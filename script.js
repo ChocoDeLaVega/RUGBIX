@@ -2908,22 +2908,41 @@ function renderMatch() {
   const filledBanc = bancSlots.filter(s => equipe[s.id]);
 
   // Générer l'équipe CPU complète (titulaires + banc, type de banc aléatoire)
-  // Adversaire : équipe RUGBIX aléatoire ou club choisi (légendes comprises)
-  const playableClubs = Object.keys(TEAMS).filter(k => clubCanField(k));
-  if (matchOpponent !== "rugbix" && !playableClubs.includes(matchOpponent)) matchOpponent = "rugbix";
+  // Conditions du match : légendes chez l'adversaire (oui/non) et composition (aléatoire / meilleur XV)
+  const withLegends = matchOptions.legends;
+  const playableClubs = Object.keys(TEAMS).filter(k => clubCanField(k, withLegends));
+  let clubNote = "";
+  if (matchOpponent !== "rugbix" && !playableClubs.includes(matchOpponent)) {
+    clubNote = `${TEAMS[matchOpponent] ? TEAMS[matchOpponent].name : "Ce club"} ne peut pas aligner un XV complet sans légendes : l'adversaire est remis sur l'équipe RUGBIX.`;
+    matchOpponent = "rugbix";
+  }
   const isClubMatch = matchOpponent !== "rugbix";
-  const cpuSquad = isClubMatch ? generateClubSquad(matchOpponent) : generateRandomCpuSquad();
+  const cpuSquad = matchOptions.bestXV
+    ? generateBestSquad(isClubMatch ? getClubPool(matchOpponent, withLegends) : getRugbixPool(withLegends))
+    : (isClubMatch ? generateClubSquad(matchOpponent, withLegends) : generateRandomCpuSquad(withLegends));
   const cpuLabel = isClubMatch ? TEAMS[matchOpponent].name : RUGBIX_TEAM_NAME;
+  const conditionsText = `${matchOptions.bestXV ? "Meilleur XV" : "Composition aléatoire"} · ${withLegends ? "avec légendes" : "sans légendes"}`;
+  const conditionsTag = [matchOptions.bestXV ? "Meilleur XV" : "", withLegends ? "" : "sans légendes"].filter(Boolean).join(", ");
+  const dis = matchInProgress ? "disabled" : "";
 
   container.innerHTML = `
     <div class="match-opponent-row">
       <label for="match-opponent-select">Adversaire :</label>
       <select id="match-opponent-select" ${matchInProgress ? "disabled" : ""}>
-        <option value="rugbix">${RUGBIX_TEAM_NAME} (aléatoire)</option>
+        <option value="rugbix">${RUGBIX_TEAM_NAME}</option>
         ${playableClubs.map(k => `<option value="${k}">${TEAMS[k].name}</option>`).join("")}
       </select>
       <button id="match-reroll-btn" class="banc-btn" ${matchInProgress ? "disabled" : ""}>🎲 Autre composition</button>
     </div>
+    <div class="match-conditions-row">
+      <span class="match-conditions-label">Conditions du match :</span>
+      <label class="match-check"><input type="checkbox" class="match-cond" data-cond="legends-yes" ${withLegends ? "checked" : ""} ${dis}><span>Avec légendes</span></label>
+      <label class="match-check"><input type="checkbox" class="match-cond" data-cond="legends-no" ${withLegends ? "" : "checked"} ${dis}><span>Sans légendes</span></label>
+      <span class="match-cond-sep"></span>
+      <label class="match-check"><input type="checkbox" class="match-cond" data-cond="random" ${matchOptions.bestXV ? "" : "checked"} ${dis}><span>Aléatoire</span></label>
+      <label class="match-check"><input type="checkbox" class="match-cond" data-cond="best" ${matchOptions.bestXV ? "checked" : ""} ${dis}><span>Meilleur XV</span></label>
+    </div>
+    ${clubNote ? `<div class="match-conditions-note">${clubNote}</div>` : ""}
     <div class="match-top-row">
       <div class="match-main-col">
         <div class="match-setup">
@@ -2936,6 +2955,7 @@ function renderMatch() {
           <div class="match-team-card match-team-cpu">
             <div class="match-team-label">Adversaire</div>
             <div class="match-team-name" id="match-cpu-name">${cpuLabel}</div>
+            <div class="match-team-conditions">${conditionsText}</div>
             <div class="match-team-rating" id="match-cpu-rating">—</div>
           </div>
         </div>
@@ -2997,6 +3017,18 @@ function renderMatch() {
   document.getElementById("match-reroll-btn").onclick = () => {
     if (!matchInProgress) renderMatch();
   };
+  // Cases à cocher : dans chaque paire, une case est toujours cochée (cocher l'une décoche l'autre)
+  document.querySelectorAll(".match-cond").forEach(box => {
+    box.onchange = () => {
+      if (matchInProgress) { box.checked = !box.checked; return; }
+      const c = box.dataset.cond;
+      if (c === "legends-yes") matchOptions.legends = true;
+      else if (c === "legends-no") matchOptions.legends = false;
+      else if (c === "random") matchOptions.bestXV = false;
+      else if (c === "best") matchOptions.bestXV = true;
+      renderMatch();
+    };
+  });
 
   document.getElementById("start-match-btn").onclick = () => {
     if (matchInProgress) return;
@@ -3004,7 +3036,7 @@ function renderMatch() {
     const cpuBanc = cpuSquad.bancSlots.map(s => cpuSquad.bancMap[s.id]).filter(Boolean);
     const userTitulaires = filledTitulaires.map(s => equipe[s.id]);
     const userBancPlayers = bancSlots.map(s => equipe[s.id]).filter(Boolean);
-    startMatchSimulation(userTitulaires, userBancPlayers, cpuTitulaires, cpuBanc, userRating, cpuRating, cpuLabel);
+    startMatchSimulation(userTitulaires, userBancPlayers, cpuTitulaires, cpuBanc, userRating, cpuRating, cpuLabel, conditionsTag);
   };
 }
 
@@ -3061,6 +3093,8 @@ function computeTeamRating(players) {
 // ===== MATCH CLUB : DEBUT =====
 // Adversaire choisi dans l'onglet Match : "rugbix" (équipe aléatoire) ou la clé d'un club de TEAMS.
 let matchOpponent = "rugbix";
+// Conditions du match : légendes dans l'équipe adverse ? composition aléatoire ou meilleur XV ?
+let matchOptions = { legends: true, bestXV: false };
 const RUGBIX_TEAM_NAME = "Équipe RUGBIX";
 
 function shuffledCopy(list) {
@@ -3073,10 +3107,11 @@ function shuffledCopy(list) {
 }
 
 // Joueurs d'un club : ceux de ce club + les légendes qui y ont joué (liste « clubs » de leur carrière)
-function getClubPool(clubKey) {
+function getClubPool(clubKey, withLegends = true) {
   const seen = new Set(); // un joueur présent en double dans la base ne peut être aligné qu'une fois
   return PLAYERS.filter(p => {
     if (!(p.team === clubKey || (p.clubs || []).includes(clubKey))) return false;
+    if (!withLegends && p.rarity === "legendaire") return false;
     const key = getCardKey(p);
     if (seen.has(key)) return false;
     seen.add(key);
@@ -3113,15 +3148,15 @@ function assignPlayersToSlots(pool, slots, usedKeys) {
 }
 
 // Un club est jouable s'il peut aligner un XV complet (un joueur par poste)
-function clubCanField(clubKey) {
+function clubCanField(clubKey, withLegends = true) {
   const titulaires = EQUIPE_SLOTS.filter(s => !s.remplacant);
-  const map = assignPlayersToSlots(getClubPool(clubKey), titulaires, new Set());
+  const map = assignPlayersToSlots(getClubPool(clubKey, withLegends), titulaires, new Set());
   return Object.keys(map).length === titulaires.length;
 }
 
 // Composition aléatoire d'un club : XV + banc (type 5-3, 6-2 ou 7-1 tiré au hasard)
-function generateClubSquad(clubKey) {
-  const pool = getClubPool(clubKey);
+function generateClubSquad(clubKey, withLegends = true) {
+  const pool = getClubPool(clubKey, withLegends);
   const titulaires = EQUIPE_SLOTS.filter(s => !s.remplacant);
   const titulairesMap = assignPlayersToSlots(pool, titulaires, new Set());
   const used = new Set(Object.values(titulairesMap).map(getCardKey));
@@ -3135,13 +3170,65 @@ function generateClubSquad(clubKey) {
 }
 // ===== MATCH CLUB : FIN =====
 
-function generateRandomCpuSquad() {
+// Tous les joueurs de la base (sans doublon), avec ou sans légendes : réservoir de l'équipe RUGBIX
+function getRugbixPool(withLegends = true) {
+  const seen = new Set();
+  return PLAYERS.filter(p => {
+    if (!withLegends && p.rarity === "legendaire") return false;
+    const k = getCardKey(p);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+// Place les MEILLEURS joueurs (par note) sur les postes : les joueurs sont examinés du mieux noté au moins bien noté
+// et chacun est retenu tant qu'il reste une répartition possible des postes. L'ensemble retenu est ainsi
+// le plus fort possible sous la contrainte des postes. Les postes sans joueur compatible restent vides.
+function assignBestPlayersToSlots(pool, slots, usedKeys) {
+  const notes = new Map(pool.map(p => [getCardKey(p), getPlayerNote(p)]));
+  const players = pool.filter(p => !usedKeys.has(getCardKey(p)))
+    .sort((a, b) => notes.get(getCardKey(b)) - notes.get(getCardKey(a)));
+  const slotPostes = slots.map(s => (s.remplacant ? s.postes : [s.poste]));
+  const playerOfSlot = new Array(slots.length).fill(-1);
+
+  function tryPlace(pi, seen) {
+    for (let si = 0; si < slots.length; si++) {
+      if (seen[si]) continue;
+      if (!(players[pi].positions || []).some(pos => slotPostes[si].includes(pos))) continue;
+      seen[si] = true;
+      if (playerOfSlot[si] < 0 || tryPlace(playerOfSlot[si], seen)) { playerOfSlot[si] = pi; return true; }
+    }
+    return false;
+  }
+  players.forEach((_, pi) => { tryPlace(pi, []); });
+
+  const map = {};
+  playerOfSlot.forEach((pi, si) => { if (pi >= 0) map[slots[si].id] = players[pi]; });
+  return map;
+}
+
+// Meilleur XV d'un réservoir de joueurs : meilleurs titulaires, puis meilleurs remplaçants parmi les restants
+function generateBestSquad(pool) {
+  const titulaires = EQUIPE_SLOTS.filter(s => !s.remplacant);
+  const titulairesMap = assignBestPlayersToSlots(pool, titulaires, new Set());
+  const used = new Set(Object.values(titulairesMap).map(getCardKey));
+
+  const bancKeys = Object.keys(BANC_CONFIGS);
+  const bancType = bancKeys[Math.floor(Math.random() * bancKeys.length)];
+  const bancSlots = BANC_CONFIGS[bancType].slots.map(s => ({ ...s, remplacant: true }));
+  const bancMap = assignBestPlayersToSlots(pool, bancSlots, used);
+  return { titulairesMap, bancMap, bancSlots, bancType };
+}
+
+function generateRandomCpuSquad(withLegends = true) {
+  const basePlayers = withLegends ? PLAYERS : PLAYERS.filter(p => p.rarity !== "legendaire");
   const titulaires = EQUIPE_SLOTS.filter(s => !s.remplacant);
   const usedKeys = new Set();
 
   const titulairesMap = {};
   titulaires.forEach(slot => {
-    const eligible = PLAYERS.filter(p =>
+    const eligible = basePlayers.filter(p =>
       (p.positions || []).includes(slot.poste) && !usedKeys.has(getCardKey(p))
     );
     if (eligible.length === 0) return;
@@ -3158,7 +3245,7 @@ function generateRandomCpuSquad() {
   const bancMap = {};
   bancSlots.forEach(slot => {
     const slotPostes = slot.postes || [slot.poste];
-    const eligible = PLAYERS.filter(p =>
+    const eligible = basePlayers.filter(p =>
       (p.positions || []).some(pos => slotPostes.includes(pos)) && !usedKeys.has(getCardKey(p))
     );
     if (eligible.length === 0) return;
@@ -3173,7 +3260,7 @@ function generateRandomCpuSquad() {
 // ---------------------------------------------------------
 // SIMULATION DU MATCH — commentaire en direct + score
 // ---------------------------------------------------------
-function startMatchSimulation(userTitulaires, userBanc, cpuTitulaires, cpuBanc, userRating, cpuRating, cpuName = RUGBIX_TEAM_NAME) {
+function startMatchSimulation(userTitulaires, userBanc, cpuTitulaires, cpuBanc, userRating, cpuRating, cpuName = RUGBIX_TEAM_NAME, conditionsTag = "") {
   matchInProgress = true;
   const startBtn = document.getElementById("start-match-btn");
   const logEl = document.getElementById("match-log");
@@ -3266,7 +3353,7 @@ function startMatchSimulation(userTitulaires, userBanc, cpuTitulaires, cpuBanc, 
     else matchStats.losses += 1;
 
     // Ajouter le match en tête d'historique — le plus récent écrase le plus ancien (max 10)
-    matchHistory.unshift({ result, userScore, cpuScore, opponent: cpuName });
+    matchHistory.unshift({ result, userScore, cpuScore, opponent: cpuName + (conditionsTag ? " · " + conditionsTag : "") });
     if (matchHistory.length > 10) matchHistory.length = 10;
 
     // Rafraîchir immédiatement le panneau historique/stats
