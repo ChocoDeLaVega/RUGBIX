@@ -1696,6 +1696,13 @@ function renderCollection() {
     if (clubFilter !== "all") ownedPlayers = ownedPlayers.filter(p => p.team === clubFilter);
     const posteFilter = document.getElementById("poste-filter-select")?.value || "all";
     if (posteFilter !== "all") ownedPlayers = ownedPlayers.filter(p => (p.positions||[]).includes(posteFilter));
+  } else if (sortMode === "quantity") {
+    // Doublons : joueurs possédés en 2 exemplaires ou plus
+    ownedPlayers = ownedPlayers.filter(p => getEntry(getCardKey(p)).count >= 2);
+    if (ownedPlayers.length === 0) {
+      container.innerHTML = `<div class="empty-card">Aucun doublon pour l'instant.<br>Les joueurs que tu possèdes en plusieurs exemplaires apparaîtront ici.</div>`;
+      return;
+    }
   } else if (sortMode === "recent") {
     const todayStart = new Date(); todayStart.setHours(0,0,0,0);
     ownedPlayers = ownedPlayers.filter(p => (getEntry(getCardKey(p)).obtainedAt||0) >= todayStart.getTime());
@@ -1896,6 +1903,14 @@ function sortPlayers(players, mode, tab = "collection") {
         const entryB = getEntry(getCardKey(b));
         return (entryB.obtainedAt || 0) - (entryA.obtainedAt || 0) ||
           (applyPosteSecondary ? posteRank(a) - posteRank(b) : 0);
+      });
+      break;
+
+    case "quantity":
+      // du plus grand nombre d'exemplaires au plus petit, puis par rareté, note et nom
+      players.sort((a, b) => {
+        const diff = getEntry(getCardKey(b)).count - getEntry(getCardKey(a)).count;
+        return diff || (RARITY_RANK[b.rarity] || 0) - (RARITY_RANK[a.rarity] || 0) || getPlayerNote(b) - getPlayerNote(a) || a.name.localeCompare(b.name);
       });
       break;
 
