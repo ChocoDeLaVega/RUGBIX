@@ -241,6 +241,14 @@ function setupProgressSync() {
         if (migrateStatsKeys()) saveData();
         renderPlayerStatsTable();
       }
+      if (Array.isArray(data.versusPlayerStats)) {   // autre appareil : bilan et statistiques Versus à jour
+        versusPlayerStats = playerStatsFromArray(data.versusPlayerStats);
+        versusStatsVersion++;
+        migrateStatsKeys(versusPlayerStats);
+        if (data.versusRecord) versusRecord = Object.assign({ played: 0, wins: 0, draws: 0, losses: 0 }, data.versusRecord);
+        if (Array.isArray(data.versusHistory)) versusHistory = data.versusHistory;
+        renderVersusIfVisible();
+      }
       if (data.banc && BANC_CONFIGS[data.banc]) currentBanc = data.banc;
 
       if (data.equipe) {
@@ -297,6 +305,13 @@ async function loadProgressFromFirebase() {
       playerStats = playerStatsFromArray(data.playerStats);
       playerStatsVersion++;
       if (migrateStatsKeys()) saveData();
+      versusRecord = Object.assign({ played: 0, wins: 0, draws: 0, losses: 0 }, data.versusRecord || {});
+      versusHistory = Array.isArray(data.versusHistory) ? data.versusHistory : [];
+      versusPlayerStats = playerStatsFromArray(data.versusPlayerStats);
+      versusStatsVersion++;
+      migrateStatsKeys(versusPlayerStats);
+      versusRewardState = data.versusReward || { day: "", n: 0 };
+      versusActive = data.versusActive || null;
     } else {
       collection = {};
       coins = 900;
@@ -305,6 +320,7 @@ async function loadProgressFromFirebase() {
       matchHistory = [];
       matchStats = { played: 0, wins: 0, draws: 0, losses: 0 };
       playerStats = {}; playerStatsVersion++;
+      versusRecord = { played: 0, wins: 0, draws: 0, losses: 0 }; versusHistory = []; versusPlayerStats = {}; versusStatsVersion++; versusRewardState = { day: "", n: 0 }; versusActive = null;
       await saveToFirebase();
     }
   } catch(e) {
@@ -315,6 +331,7 @@ async function loadProgressFromFirebase() {
     matchHistory = [];
     matchStats = { played: 0, wins: 0, draws: 0, losses: 0 };
     playerStats = {}; playerStatsVersion++;
+    versusRecord = { played: 0, wins: 0, draws: 0, losses: 0 }; versusHistory = []; versusPlayerStats = {}; versusStatsVersion++; versusRewardState = { day: "", n: 0 }; versusActive = null;
   }
 }
 
@@ -341,6 +358,7 @@ function saveData() {
         matchHistory,
         matchStats,
         playerStats: serializePlayerStats(),
+        versusRecord, versusHistory, versusPlayerStats: serializeStatsObj(versusPlayerStats), versusActive: versusActive || null, versusReward: versusRewardState,
         lastSaved: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true });
     } catch(e) {
@@ -371,6 +389,7 @@ async function saveToFirebase() {
       matchHistory,
       matchStats,
       playerStats: serializePlayerStats(),
+      versusRecord, versusHistory, versusPlayerStats: serializeStatsObj(versusPlayerStats), versusActive: versusActive || null, versusReward: versusRewardState,
       lastSaved: firebase.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
   } catch(e) {
@@ -609,6 +628,7 @@ function setupAuth() {
   document.getElementById("logout-btn").addEventListener("click", async () => {
     if (confirm("Se déconnecter de Rugbix ?")) {
       await saveToFirebase(); // Sauvegarde finale avant déco
+      versusReset();
       await firebase.auth().signOut();
       collection = {};
       coins = 0;
@@ -644,6 +664,8 @@ function getAuthError(code) {
 function init() {
   renderPacks();
   startClubPackTicker();
+  setupMatchSubtabs();
+  versusInit();
   setupTabs();
   updateSecondaryFilters("collection");
   renderCollection();
@@ -823,7 +845,8 @@ function setupTabs() {
       if (btn.dataset.tab === "collection") { updateSecondaryFilters("collection"); renderCollection(); }
       if (btn.dataset.tab === "album") { updateSecondaryFilters("album"); renderAlbum(); }
       if (btn.dataset.tab === "equipe") renderEquipe();
-      if (btn.dataset.tab === "match") renderMatch();
+      if (btn.dataset.tab === "match") renderMatchTab();
+      if (btn.dataset.tab !== "match") versusStopLobby();
       if (btn.dataset.tab === "admin" && isAdmin()) renderAdmin();
     });
   });
@@ -1576,6 +1599,7 @@ function generateBaseStats(player) {
 
 // Retourne les 5 sous-stats d'un joueur (priorité : overrides admin > data.js > généré)
 function getPlayerStats(player) {
+  if (player._snap && player.stats) return player.stats;
   const key = `${player.name}|${player.team}`;
   const base = generateBaseStats(player);
   if (statsOverrides[key]) return { ...base, ...statsOverrides[key] };
@@ -1608,6 +1632,7 @@ function calculerNoteGenerale(player, stats) {
 }
 
 function getPlayerNote(player) {
+  if (player._snap) return player.note;   // copie d'un joueur (Match Versus) : la note enregistrée fait foi
   const key = `${player.name}|${player.team}`;
   // Priorité 1 : note générale forcée par l'admin (Firestore)
   if (noteOverrides[key] !== undefined) return noteOverrides[key];
@@ -2460,60 +2485,76 @@ function playerStatsFromArray(arr) {
 }
 
 // Un joueur renommé (ou changé de club) garde son historique
-function migrateStatsKeys() {
+function migrateStatsKeys(obj = playerStats) {
   let changed = false;
-  Object.keys(playerStats).forEach(oldKey => {
+  Object.keys(obj).forEach(oldKey => {
     const nk = resolveKey(oldKey);
     if (nk === oldKey) return;
-    if (!playerStats[nk]) playerStats[nk] = zeroPlayerStats();
-    addPlayerStats(playerStats[nk], playerStats[oldKey]);
-    delete playerStats[oldKey];
+    if (!obj[nk]) obj[nk] = zeroPlayerStats();
+    addPlayerStats(obj[nk], obj[oldKey]);
+    delete obj[oldKey];
     changed = true;
   });
-  if (changed) playerStatsVersion++;
+  if (changed) { if (obj === playerStats) playerStatsVersion++; else versusStatsVersion++; }
   return changed;
 }
 
-function renderPlayerStatsTable() {
-  const zone = document.getElementById("equipe-stats");
+function serializeStatsObj(obj) {
+  return Object.entries(obj || {}).map(([k, v]) => ({ k, ...v }));
+}
+
+const statsUI = { main: { sort: { key: "matchs", dir: -1 }, open: true }, versus: { sort: { key: "matchs", dir: -1 }, open: true } };
+
+function renderStatsTableInto(zoneId, stats, ui, version, title, emptyText, rerender) {
+  const zone = document.getElementById(zoneId);
   if (!zone) return;
-  const stamp = String(playerStatsVersion) + "|" + playerStatsSort.key + playerStatsSort.dir;
+  const stamp = String(version) + "|" + ui.sort.key + ui.sort.dir;
   if (zone.dataset.stamp === stamp && zone.innerHTML) return;   // rien n'a changé
   zone.dataset.stamp = stamp;
 
   const byKey = new Map(PLAYERS.map(p => [getCardKey(p), p]));
-  const rows = Object.entries(playerStats).map(([key, st]) => {
+  const rows = Object.entries(stats).map(([key, st]) => {
     const p = byKey.get(key);
     return { name: p ? p.name : key.split("|")[0], poste: p ? (p.positions || []).join(" / ") : "", st };
   });
-  const { key: sk, dir } = playerStatsSort;
+  const { key: sk, dir } = ui.sort;
   rows.sort((a, b) => {
     if (sk === "name") return dir * a.name.localeCompare(b.name);
     return dir * ((a.st[sk] || 0) - (b.st[sk] || 0)) || (b.st.matchs - a.st.matchs) || a.name.localeCompare(b.name);
   });
 
-  const arrow = k => (playerStatsSort.key === k ? (playerStatsSort.dir === -1 ? " ▼" : " ▲") : "");
+  const arrow = k => (ui.sort.key === k ? (ui.sort.dir === -1 ? " ▼" : " ▲") : "");
   const head = `<th class="stats-name-col" data-sort="name">Joueur${arrow("name")}</th>` +
     PLAYER_STAT_COLUMNS.map(c => `<th data-sort="${c.key}" title="${c.title}">${c.label}${arrow(c.key)}</th>`).join("");
   const body = rows.map(r => `<tr><td class="stats-name-col"><span class="stats-player">${r.name}</span>${r.poste ? `<small>${r.poste}</small>` : ""}</td>` +
     PLAYER_STAT_COLUMNS.map(c => { const v = r.st[c.key] || 0; return `<td class="${v ? "" : "zero"}">${v}</td>`; }).join("") + "</tr>").join("");
 
   zone.innerHTML = `
-    <details class="stats-details" ${playerStatsOpen ? "open" : ""}>
-      <summary>📊 Statistiques de mes joueurs <span class="stats-count">${rows.length} joueur${rows.length > 1 ? "s" : ""}</span></summary>
+    <details class="stats-details" ${ui.open ? "open" : ""}>
+      <summary>${title} <span class="stats-count">${rows.length} joueur${rows.length > 1 ? "s" : ""}</span></summary>
       ${rows.length === 0
-        ? `<p class="stats-empty">Aucun match disputé pour l'instant. Les statistiques de tes titulaires et de tes remplaçants entrés en jeu apparaîtront ici après chaque match.</p>`
+        ? `<p class="stats-empty">${emptyText}</p>`
         : `<div class="stats-scroll"><table class="stats-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`}
     </details>`;
 
-  zone.querySelector("details").addEventListener("toggle", e => { playerStatsOpen = e.target.open; });
+  zone.querySelector("details").addEventListener("toggle", e => { ui.open = e.target.open; });
   zone.querySelectorAll("th[data-sort]").forEach(th => {
     th.addEventListener("click", () => {
       const k = th.dataset.sort;
-      playerStatsSort = playerStatsSort.key === k ? { key: k, dir: -playerStatsSort.dir } : { key: k, dir: k === "name" ? 1 : -1 };
-      renderPlayerStatsTable();
+      ui.sort = ui.sort.key === k ? { key: k, dir: -ui.sort.dir } : { key: k, dir: k === "name" ? 1 : -1 };
+      rerender();
     });
   });
+}
+
+function renderPlayerStatsTable() {
+  renderStatsTableInto("equipe-stats", playerStats, statsUI.main, playerStatsVersion, "📊 Statistiques de mes joueurs",
+    "Aucun match disputé pour l'instant. Les statistiques de tes titulaires et de tes remplaçants entrés en jeu apparaîtront ici après chaque match.", renderPlayerStatsTable);
+}
+
+function renderVersusStatsTable() {
+  renderStatsTableInto("versus-stats", versusPlayerStats, statsUI.versus, versusStatsVersion, "📊 Statistiques Versus",
+    "Aucun Match Versus disputé pour l'instant. Les statistiques de tes joueurs apparaîtront ici après chaque Match Versus mené à son terme.", renderVersusStatsTable);
 }
 
 // Retourne les slots de remplaçants du banc actuel, au format EQUIPE_SLOTS
@@ -2537,6 +2578,7 @@ let lastClickedSlotId = null; // dernier poste cliqué, pour l'aperçu à droite
 let currentSlotId = null;
 
 function renderEquipe() {
+  updateEquipeLockNote();
   renderPlayerStatsTable();
   const container = document.getElementById("pitch-container");
   container.innerHTML = "";
@@ -2639,7 +2681,7 @@ function renderEquipe() {
     if (!btn) return;
     btn.classList.toggle("active", currentBanc === bancKey);
     btn.onclick = () => {
-      if (currentBanc === bancKey) return;
+      if (versusLocked() || currentBanc === bancKey) return;
       currentBanc = bancKey;
       // Nettoyer les slots remplaçants (les postes changent selon le banc)
       Object.keys(equipe).forEach(id => {
@@ -2653,6 +2695,7 @@ function renderEquipe() {
   // Boutons Compo Type / Réinitialiser
   document.getElementById("compo-type-btn").onclick = doCompoType;
   document.getElementById("reset-equipe-btn").onclick = () => {
+    if (versusLocked()) return;
     equipe = {};
     lastClickedSlotId = null;
     renderEquipe();
@@ -2682,7 +2725,7 @@ function buildPitchSlot(slot, player) {
   el.addEventListener("click", () => {
     lastClickedSlotId = slot.id;
     if (player) updateEquipePreview(player);
-    openPlayerSelect(slot);
+    if (!versusLocked()) openPlayerSelect(slot);   // composition verrouillée pendant un Match Versus
   });
   return el;
 }
@@ -2771,6 +2814,7 @@ function openPlayerSelect(slot) {
     removeBtn.className = "remove-player-btn";
     removeBtn.textContent = `🗑️ Retirer ${existing.name}`;
     removeBtn.onclick = () => {
+      if (versusLocked()) return;
       delete equipe[currentSlotId];
       closePlayerSelect();
       renderEquipe();
@@ -2846,6 +2890,7 @@ function buildPlayerSelectRow(player, slot) {
 
   if (!isSelected) {
     row.querySelector(".psr-add-btn").addEventListener("click", () => {
+      if (versusLocked()) return;
       equipe[currentSlotId] = player;
       closePlayerSelect();
       renderEquipe();
@@ -2866,6 +2911,7 @@ function closePlayerSelect() {
 // COMPO TYPE
 // ---------------------------------------------------------
 function doCompoType() {
+  if (versusLocked()) return;
   const newEquipe = {};
 
   // Titulaires (les 15 premiers slots, sans remplacant) + remplaçants du banc actuel
@@ -3620,27 +3666,8 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
   // STATISTIQUES INDIVIDUELLES de l'équipe de l'utilisateur : qui a joué, combien de temps, et ce qu'il a fait.
   // Un titulaire est compté dès le coup d'envoi ; un remplaçant seulement s'il entre en jeu.
   // ---------------------------------------------------------
-  const ustats = {};          // clé joueur -> compteurs du match
-  const stint = {};           // clé joueur -> minute d'entrée sur le terrain (période en cours)
-  const minutesOn = {};       // clé joueur -> minutes jouées
-  const appeared = new Map(); // clé joueur -> joueur ayant pris part au match
-  const randInt = (a, b) => a + Math.floor(Math.random() * (b - a + 1));
+  const randInt = (x, y) => x + Math.floor(Math.random() * (y - x + 1));
   const clampN = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-  function ensureStat(p) {
-    const k = getCardKey(p);
-    if (!ustats[k]) {
-      ustats[k] = { matchs: 1, essais: 0, penalites: 0, transformations: 0, drops: 0, jaunes: 0, rouges: 0, plaquages: 0, grattages: 0, metres: 0, cassees: 0 };
-      appeared.set(k, p);
-    }
-    return ustats[k];
-  }
-  function addStat(p, field, n = 1) { if (p) ensureStat(p)[field] += n; }
-  function startStint(p, minute) { ensureStat(p); stint[getCardKey(p)] = minute; }
-  function endStint(p, minute) {
-    const k = getCardKey(p);
-    if (stint[k] !== undefined) { minutesOn[k] = (minutesOn[k] || 0) + Math.max(0, minute - stint[k]); delete stint[k]; }
-  }
-  userTitulaires.forEach(p => startStint(p, 0));
 
   // Actions racontées dans le commentaire -> compteurs du joueur cité
   const STAT_TAGS = [
@@ -3649,17 +3676,6 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     [/grappille quelques mètres/i, "metres"],
     [/redouble à l'intérieur|Passe après contact/i, "cassee"]
   ];
-  function applyTag(p, text) {
-    if (!p) return;
-    const hit = STAT_TAGS.find(([re]) => re.test(text));
-    if (!hit) return;
-    const tag = hit[1];
-    if (tag === "plaquage") addStat(p, "plaquages");
-    else if (tag === "grattage") { addStat(p, "grattages"); addStat(p, "plaquages"); }
-    else if (tag === "metres") addStat(p, "metres", randInt(6, 14));
-    else if (tag === "cassee") { addStat(p, "cassees"); addStat(p, "metres", randInt(10, 25)); }
-  }
-
   // Activité « de fond » de chaque joueur (plaquages, mètres...), selon son poste, son temps de jeu et ses sous-notes
   const POSTE_RATES = {   // par match de 80 min : plaquages, mètres, plaquages cassés, grattages
     "Pilier": { pl: 8, me: 18, pc: 0.3, gr: 0.2 }, "Talonneur": { pl: 9, me: 22, pc: 0.4, gr: 0.3 },
@@ -3672,20 +3688,58 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     do { k++; p *= Math.random(); } while (p > L);
     return k - 1;
   }
-  function addBaselineStats() {
-    appeared.forEach((p, k) => {
-      const mins = minutesOn[k] || 0;
-      if (mins <= 0) return;
-      const r = POSTE_RATES[(p.positions && p.positions[0]) || ""] || { pl: 7, me: 30, pc: 1, gr: 0.3 };
-      const sub = typeof getPlayerStats === "function" ? getPlayerStats(p) : null;
-      const f = v => clampN((v || 75) / 75, 0.6, 1.5);
-      const share = mins / 80, st = ustats[k];
-      st.plaquages += poisson(r.pl * share * f(sub && sub.defense));
-      st.grattages += poisson(r.gr * share * f(sub && sub.technique));
-      st.cassees += poisson(r.pc * share * f(sub && (sub.technique + sub.vitesse) / 2));
-      st.metres += Math.round(r.me * share * f(sub && (sub.vitesse + sub.puissance) / 2) * (0.6 + 0.8 * Math.random()));
-    });
+
+  // STATISTIQUES INDIVIDUELLES : qui a joué, combien de temps, et ce qu'il a fait.
+  // Un titulaire est compté dès le coup d'envoi ; un remplaçant seulement s'il entre en jeu.
+  // Un suivi par équipe (TR.user / TR.cpu) : « Mon Équipe » utilise celui de l'utilisateur, le Match Versus les deux.
+  function makeTracker() {
+    const ustats = {};          // clé joueur -> compteurs du match
+    const stint = {};           // clé joueur -> minute d'entrée sur le terrain (période en cours)
+    const minutesOn = {};       // clé joueur -> minutes jouées
+    const appeared = new Map(); // clé joueur -> joueur ayant pris part au match
+    function ensureStat(p) {
+      const k = getCardKey(p);
+      if (!ustats[k]) {
+        ustats[k] = { matchs: 1, essais: 0, penalites: 0, transformations: 0, drops: 0, jaunes: 0, rouges: 0, plaquages: 0, grattages: 0, metres: 0, cassees: 0 };
+        appeared.set(k, p);
+      }
+      return ustats[k];
+    }
+    function addStat(p, field, n = 1) { if (p) ensureStat(p)[field] += n; }
+    function startStint(p, minute) { ensureStat(p); stint[getCardKey(p)] = minute; }
+    function endStint(p, minute) {
+      const k = getCardKey(p);
+      if (stint[k] !== undefined) { minutesOn[k] = (minutesOn[k] || 0) + Math.max(0, minute - stint[k]); delete stint[k]; }
+    }
+    function applyTag(p, text) {
+      if (!p) return;
+      const hit = STAT_TAGS.find(([re]) => re.test(text));
+      if (!hit) return;
+      const tag = hit[1];
+      if (tag === "plaquage") addStat(p, "plaquages");
+      else if (tag === "grattage") { addStat(p, "grattages"); addStat(p, "plaquages"); }
+      else if (tag === "metres") addStat(p, "metres", randInt(6, 14));
+      else if (tag === "cassee") { addStat(p, "cassees"); addStat(p, "metres", randInt(10, 25)); }
+    }
+    function addBaselineStats() {
+      appeared.forEach((p, k) => {
+        const mins = minutesOn[k] || 0;
+        if (mins <= 0) return;
+        const r = POSTE_RATES[(p.positions && p.positions[0]) || ""] || { pl: 7, me: 30, pc: 1, gr: 0.3 };
+        const sub = typeof getPlayerStats === "function" ? getPlayerStats(p) : null;
+        const f = v => clampN((v || 75) / 75, 0.6, 1.5);
+        const share = mins / 80, st = ustats[k];
+        st.plaquages += poisson(r.pl * share * f(sub && sub.defense));
+        st.grattages += poisson(r.gr * share * f(sub && sub.technique));
+        st.cassees += poisson(r.pc * share * f(sub && (sub.technique + sub.vitesse) / 2));
+        st.metres += Math.round(r.me * share * f(sub && (sub.vitesse + sub.puissance) / 2) * (0.6 + 0.8 * Math.random()));
+      });
+    }
+    return { ustats, addStat, startStint, endStint, applyTag, addBaselineStats };
   }
+  const TR = { user: makeTracker(), cpu: makeTracker() };
+  userTitulaires.forEach(p => TR.user.startStint(p, 0));
+  cpuTitulaires.forEach(p => TR.cpu.startStint(p, 0));
 
   function fieldCounts() {
     return { user: activeUser.length, cpu: activeCpu.length };
@@ -3731,7 +3785,8 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
       usedSubs[side].add(getCardKey(incoming));
       cameOn[side].add(getCardKey(incoming));
       active[outIdx] = incoming;
-      if (side === "user") { endStint(outgoing, minute); startStint(incoming, minute); }
+      TR[side].endStint(outgoing, minute);
+      TR[side].startStint(incoming, minute);
 
       events.push({
         minute,
@@ -3776,7 +3831,8 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     }
 
     active.splice(active.indexOf(player), 1);
-    if (side === "user") { addStat(player, isRed ? "rouges" : "jaunes"); endStint(player, minute); }
+    TR[side].addStat(player, isRed ? "rouges" : "jaunes");
+    TR[side].endStint(player, minute);
 
     if (isRed) {
       text += ` ${label} terminera le match à ${active.length}.`;
@@ -3797,7 +3853,7 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     const active = side === "user" ? activeUser : activeCpu;
     const label = side === "user" ? userName : cpuName;
     active.push(player);
-    if (side === "user") startStint(player, minute);
+    TR[side].startStint(player, minute);
     events.push({
       minute,
       text: `⏱️ Dix minutes écoulées : <strong>${player.name}</strong> revient sur le terrain. ${label} est de nouveau à ${active.length}.`,
@@ -3844,15 +3900,14 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
       if (points === 7) {
         const kicker = pickPlayerObj(active, "kicker");
         if (kicker) text += ` Transformation réussie par <strong>${kicker.name}</strong>.`;
-        if (isUser) addStat(kicker, "transformations");
+        TR[team].addStat(kicker, "transformations");
       } else {
         text += " (transformation manquée)";
       }
-      if (isUser) {
-        addStat(scorer, "essais");
-        addStat(scorer, "metres", randInt(5, 45));
-        if (role === "finisher" && Math.random() < 0.5) addStat(scorer, "cassees");
-      }
+      const S = TR[team];
+      S.addStat(scorer, "essais");
+      S.addStat(scorer, "metres", randInt(5, 45));
+      if (role === "finisher" && Math.random() < 0.5) S.addStat(scorer, "cassees");
       events.push({ minute, text, team, points, important: true, kind: "essai" });
       return;
     }
@@ -3860,7 +3915,7 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     if (phase === "penalite" || phase === "dropgoal") {
       const [role, tpl] = randomOf(T[phase]);
       const kicker = pickPlayerObj(active, role);
-      if (isUser) addStat(kicker, phase === "dropgoal" ? "drops" : "penalites");
+      TR[team].addStat(kicker, phase === "dropgoal" ? "drops" : "penalites");
       events.push({
         minute,
         text: withName(tpl, (kicker && kicker.name) || teamName),
@@ -3872,7 +3927,7 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     // Phases sans points : conquête, jeu courant, jeu au pied, défense, erreurs
     const [role, tpl] = randomOf(T[phase]);
     const actor = pickPlayerObj(active, role);
-    if (isUser) applyTag(actor, tpl);
+    TR[team].applyTag(actor, tpl);
     events.push({ minute, text: withName(tpl, (actor && actor.name) || teamName), team, points: 0, important: false });
   }
 
@@ -3900,8 +3955,10 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
   // ---------------------------------------------------------
   // COUP DE SIFFLET FINAL + ambiance de fin de match selon le résultat
   // ---------------------------------------------------------
-  activeUser.forEach(p => endStint(p, 80));   // les joueurs encore sur le terrain au coup de sifflet final
-  addBaselineStats();
+  activeUser.forEach(p => TR.user.endStint(p, 80));   // les joueurs encore sur le terrain au coup de sifflet final
+  activeCpu.forEach(p => TR.cpu.endStint(p, 80));
+  TR.user.addBaselineStats();
+  TR.cpu.addBaselineStats();
 
   let userPts = 0, cpuPts = 0;
   events.forEach(e => {
@@ -3923,10 +3980,657 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
     events.push({ minute: 80, text, team: null, points: 0, important: false });
   }
 
-  events.playerStats = ustats;   // statistiques individuelles de l'équipe de l'utilisateur pour ce match
+  events.playerStats = TR.user.ustats;      // statistiques individuelles de l'équipe de l'utilisateur pour ce match
+  events.cpuPlayerStats = TR.cpu.ustats;    // et de l'équipe adverse (utilisée par le Match Versus)
   return events;
 }
 
+
+// =========================================================
+// MATCH VERSUS — match en direct entre deux joueurs connectés
+// ===== VERSUS : DEBUT =====
+//
+// Déroulement : défi (document « versus/<id> » dans Firestore) -> acceptation -> l'hôte (celui qui a lancé le défi)
+// simule le match UNE fois et l'enregistre -> les deux écrans rejouent le même commentaire au même moment.
+// Chaque écran envoie un « battement de cœur » ; sans nouvelles de l'adversaire pendant STALE_MS, il a quitté :
+// défaite automatique (28-0 pour l'autre). Le résultat est appliqué une seule fois à chaque compte.
+// =========================================================
+const VERSUS_CFG = Object.assign({
+  HB_MS: 4000,             // battement de cœur envoyé pendant un défi ou un match
+  STALE_MS: 12000,         // sans nouvelles de l'adversaire pendant ce délai : il a quitté la partie
+  EXPIRE_MS: 60000,        // durée de validité d'un défi
+  START_DELAY_MS: 4000,    // délai avant le coup d'envoi (les deux écrans démarrent ensemble)
+  DELAY_SCALE: 1,          // 1 = vitesse normale du commentaire
+  FORFEIT_SCORE: 28,       // score d'une victoire par forfait
+  REWARD: 300,             // RUGBIZ gagnés par victoire
+  REWARD_ON_FORFEIT: false,// une victoire par forfait rapporte-t-elle des RUGBIZ ? (non : évite les échanges entre deux comptes)
+  DAILY_REWARDS_MAX: 5,    // victoires récompensées par jour (même jour de référence que les packs quotidiens)
+  PRESENCE_FRESH_MS: 60000 // un joueur est « connecté » s'il a donné signe de vie dans ce délai
+}, (typeof window !== "undefined" && window.__VERSUS_CFG) || {});
+
+// ---- État (une partie des données est enregistrée dans le compte : voir saveData) ----
+let versusActive = null;                  // id du défi / match en cours (enregistré : permet de retrouver un match après une déconnexion)
+let versusRecord = { played: 0, wins: 0, draws: 0, losses: 0 };
+let versusHistory = [];                   // derniers matchs Versus
+let versusPlayerStats = {};               // statistiques cumulées des joueurs en Versus (tableau à part)
+let versusStatsVersion = 0;
+let versusRewardState = { day: "", n: 0 }; // victoires récompensées aujourd'hui
+
+let versusDoc = null;                     // dernier état connu du document du défi / match
+let versusUnsub = null;                   // écoute du document
+let versusIncomingUnsub = null;           // écoute des défis reçus
+let versusLobbyUnsub = null;              // écoute des joueurs connectés
+let versusTimer = null;                   // horloge : battement, lecture du match, délais
+let versusSeen = { value: null, at: 0 };  // dernier battement de l'adversaire observé (et quand)
+let versusLastHb = 0;
+let versusSimulating = false, versusForfeiting = false, versusMarkingDone = false;
+let versusShown = 0;                      // nombre de lignes de commentaire déjà affichées
+let versusIncoming = [];                  // défis reçus en attente
+let versusLobby = [];                     // joueurs connectés
+let versusNotice = "";                    // message affiché (refus, expiration...)
+let versusLastResult = null;              // dernier résultat, affiché jusqu'au prochain défi
+const versusApplied = new Set();
+let matchSub = "pve";                     // sous-onglet de « Match » : "pve" (contre l'IA) ou "versus"
+
+const versusMyUid = () => (currentUser && currentUser.uid) || null;
+const versusMyName = () => (currentUser && (currentUser.displayName || (currentUser.email || "").split("@")[0])) || "Joueur";
+const versusRef = id => db.collection("versus").doc(id);
+const versusSide = d => (d.fromUid === versusMyUid() ? "from" : "to");
+// Tant qu'un défi ou un match est en cours, la composition (titulaires, remplaçants, type de banc) est verrouillée
+function versusLocked() { return !!versusActive; }
+
+// ---- Compositions ----
+function snapPlayer(p) {
+  return { name: p.name, team: p.team, rarity: p.rarity, positions: [...(p.positions || [])], nat: p.nat || "FRA",
+    note: getPlayerNote(p), stats: getPlayerStats(p) };
+}
+
+function versusRosterReady() {
+  const missing = EQUIPE_SLOTS.filter(s => !s.remplacant && !equipe[s.id]).length;
+  const bench = getBancSlots();
+  return { ok: missing === 0, missing, benchFilled: bench.filter(s => equipe[s.id]).length, benchTotal: bench.length };
+}
+
+// Photo de ta composition au moment du défi : le match se joue sur cette copie
+function buildVersusRoster() {
+  return {
+    banc: currentBanc,
+    titulaires: EQUIPE_SLOTS.filter(s => !s.remplacant).map(s => ({ id: s.id, p: snapPlayer(equipe[s.id]) })),
+    bench: getBancSlots().filter(s => equipe[s.id]).map(s => ({ id: s.id, p: snapPlayer(equipe[s.id]) }))
+  };
+}
+
+function versusRosterLists(r) {
+  const mk = e => ({ ...e.p, _snap: true });
+  return { titulaires: r.titulaires.map(mk), bench: r.bench.map(mk) };
+}
+
+// ---- Simulation (faite une seule fois, par l'hôte) ----
+function simulateVersus(d) {
+  const f = versusRosterLists(d.rosterFrom), t = versusRosterLists(d.rosterTo);
+  const rf = computeTeamRating(f.titulaires), rt = computeTeamRating(t.titulaires);
+  const adv = 0.5 + Math.max(-0.3, Math.min(0.3, (rf - rt) / 100));
+  const ev = generateMatchEvents(d.from.name, d.to.name, adv, f.titulaires, f.bench, t.titulaires, t.bench);
+  let fs = 0, ts = 0, at = 0;
+  const schedule = [];
+  const events = ev.map(e => {
+    schedule.push(Math.round(at));
+    at += (e.important ? 1100 : 550) * VERSUS_CFG.DELAY_SCALE;
+    if (e.points) { if (e.team === "user") fs += e.points; else ts += e.points; }
+    const o = { minute: e.minute, text: e.text, team: e.team || null, points: e.points || 0, important: !!e.important };
+    if (e.isSub) o.isSub = true;
+    if (e.isCard) o.isCard = true;
+    if (e.field) o.field = e.field;
+    return o;
+  });
+  return {
+    events, schedule, duration: Math.round(at),
+    result: { fromScore: fs, toScore: ts, winner: fs > ts ? "from" : (ts > fs ? "to" : "draw") },
+    statsFrom: serializeStatsObj(ev.playerStats), statsTo: serializeStatsObj(ev.cpuPlayerStats)
+  };
+}
+
+// ---- Défi ----
+function versusStatusMessage(d) {
+  const side = versusSide(d), opp = side === "from" ? d.to.name : d.from.name;
+  if (d.status === "declined") {
+    if (d.reason === "busy") return `${opp} est déjà en match ou en défi.`;
+    if (d.reason === "team_incomplete") return `${opp} n'a pas encore une composition complète.`;
+    return `${opp} a refusé ton défi.`;
+  }
+  if (d.status === "expired") return "Défi expiré : pas de réponse.";
+  if (d.status === "cancelled") return d.reason === "host_left" ? "Ton adversaire a quitté avant le coup d'envoi : match annulé." : (side === "from" ? "Défi annulé." : `${opp} a annulé son défi.`);
+  return "";
+}
+
+async function versusSendChallenge(uid, name) {
+  if (versusLocked() || matchInProgress) { versusNotice = "Tu as déjà un match ou un défi en cours."; renderVersusIfVisible(); return; }
+  const ready = versusRosterReady();
+  if (!ready.ok) { versusNotice = `Ta composition est incomplète : il te manque ${ready.missing} titulaire${ready.missing > 1 ? "s" : ""} dans « Mon Équipe ».`; renderVersusIfVisible(); return; }
+  const me = versusMyUid(), now = Date.now();
+  const id = now.toString(36) + "-" + me.slice(0, 6);
+  const d = {
+    id, fromUid: me, toUid: uid, participants: [me, uid], from: { uid: me, name: versusMyName() }, to: { uid, name },
+    status: "pending", createdAt: now, expiresAt: now + VERSUS_CFG.EXPIRE_MS, rosterFrom: buildVersusRoster(), hbFrom: now
+  };
+  versusNotice = ""; versusLastResult = null;
+  try { await versusRef(id).set(d); }
+  catch (e) { versusNotice = "Impossible d'envoyer le défi : " + e.message; renderVersusIfVisible(); return; }
+  versusActive = id;
+  saveToFirebase();
+  versusWatch(id);
+  updateEquipeLockNote();
+  renderVersusIfVisible();
+}
+
+async function versusCancelChallenge() {
+  const d = versusDoc;
+  if (!d || d.status !== "pending" || versusSide(d) !== "from") return;
+  try { await versusRef(d.id).update({ status: "cancelled", reason: "host_cancel" }); } catch (e) { /* le document sera nettoyé à la prochaine mise à jour */ }
+}
+
+async function versusAccept(d) {
+  const ready = versusRosterReady();
+  if (!ready.ok) { versusDecline(d, "team_incomplete"); versusNotice = "Ton adversaire a été prévenu : ta composition est incomplète."; renderVersusIfVisible(); return; }
+  if (versusLocked() || matchInProgress) { versusDecline(d, "busy"); return; }
+  try {
+    const snap = await versusRef(d.id).get();
+    const cur = snap.exists ? snap.data() : null;
+    if (!cur || cur.status !== "pending" || Date.now() > cur.expiresAt) { versusNotice = "Ce défi n'est plus valable."; versusIncoming = []; versusShowIncoming(); renderVersusIfVisible(); return; }
+    await versusRef(d.id).update({ status: "accepted", acceptedAt: Date.now(), rosterTo: buildVersusRoster(), hbTo: Date.now() });
+  } catch (e) { versusNotice = "Impossible d'accepter le défi : " + e.message; renderVersusIfVisible(); return; }
+  versusActive = d.id; versusNotice = ""; versusLastResult = null;
+  saveToFirebase();
+  versusWatch(d.id);
+  versusIncoming = []; versusShowIncoming();
+  updateEquipeLockNote();
+  versusOpenTab();
+}
+
+function versusDecline(d, reason = "refused") {
+  versusRef(d.id).update({ status: "declined", reason }).catch(() => {});
+  versusIncoming = versusIncoming.filter(x => x.id !== d.id);
+  versusShowIncoming();
+}
+
+// ---- Écoute du match ----
+function versusWatch(id) {
+  versusStopWatch();
+  versusSeen = { value: null, at: Date.now() };
+  versusShown = 0; versusLastHb = 0; versusSimulating = false; versusForfeiting = false; versusMarkingDone = false;
+  versusUnsub = versusRef(id).onSnapshot(snap => {
+    if (!snap.exists) { versusClear("Le défi n'existe plus."); return; }
+    versusOnDoc(snap.data());
+  }, () => {});
+  if (!versusTimer) versusTimer = setInterval(versusTick, 250);
+}
+
+function versusStopWatch() {
+  if (versusUnsub) { versusUnsub(); versusUnsub = null; }
+}
+
+function versusClear(msg) {
+  versusStopWatch();
+  versusDoc = null; versusShown = 0;
+  if (msg !== undefined) versusNotice = msg;
+  if (versusActive) { versusActive = null; saveToFirebase(); }
+  updateEquipeLockNote();
+  renderVersusIfVisible();
+}
+
+function versusOnDoc(d) {
+  const prev = versusDoc;
+  versusDoc = d;
+  const side = versusSide(d), oppHb = side === "from" ? d.hbTo : d.hbFrom;
+  if (oppHb !== versusSeen.value) versusSeen = { value: oppHb, at: Date.now() };
+  if (d.status === "finished") { versusApplyResult(d); return; }
+  if (d.status === "declined" || d.status === "expired" || d.status === "cancelled") { versusClear(versusStatusMessage(d)); return; }
+  if (d.status === "accepted" && side === "from" && !versusSimulating) versusStartSimulation(d);
+  if (d.status === "running" && (!prev || prev.status !== "running") && !versusTabVisible()) versusOpenTab();   // le match démarre : on y amène le joueur
+  if (!prev || prev.status !== d.status) renderVersusIfVisible();
+  else if (d.status === "running") renderVersusLive();
+}
+
+async function versusStartSimulation(d) {
+  versusSimulating = true;
+  try {
+    const snap = await versusRef(d.id).get();
+    if (!snap.exists || snap.data().status !== "accepted") return;
+    const sim = simulateVersus(snap.data());
+    await versusRef(d.id).update({
+      status: "running", startAt: Date.now() + VERSUS_CFG.START_DELAY_MS, schedule: sim.schedule, events: sim.events,
+      duration: sim.duration, result: sim.result, statsFrom: sim.statsFrom, statsTo: sim.statsTo, hbFrom: Date.now()
+    });
+  } catch (e) { console.error("Simulation Versus :", e); versusSimulating = false; }
+}
+
+// ---- Horloge : battement, lecture du match, fin, abandons ----
+function versusTick() {
+  versusTickIncoming();
+  const d = versusDoc;
+  if (!d) return;
+  const now = Date.now(), side = versusSide(d), mine = side === "from" ? "hbFrom" : "hbTo";
+  if ((d.status === "pending" || d.status === "accepted" || d.status === "running") && now - versusLastHb >= VERSUS_CFG.HB_MS) {
+    versusLastHb = now;
+    versusRef(d.id).update({ [mine]: now }).catch(() => {});
+  }
+  if (d.status === "pending") {
+    if (side === "from") {
+      if (now > d.expiresAt) versusRef(d.id).update({ status: "expired" }).catch(() => {});
+      else renderVersusWaitTimer(d);
+    }
+  } else if (d.status === "accepted") {
+    // l'hôte lance la simulation dès qu'il voit l'acceptation ; s'il a quitté, le match est annulé
+    if (side === "to" && now - versusSeen.at > VERSUS_CFG.STALE_MS) versusRef(d.id).update({ status: "cancelled", reason: "host_left" }).catch(() => {});
+  } else if (d.status === "running") {
+    versusTickRunning(d, now, side);
+  }
+}
+
+function versusTickRunning(d, now, side) {
+  const elapsed = now - d.startAt;
+  let n = 0;
+  while (n < d.schedule.length && d.schedule[n] <= elapsed) n++;
+  if (n !== versusShown) { versusShown = n; renderVersusLive(); }
+  else if (elapsed < 0) renderVersusLive();   // compte à rebours avant le coup d'envoi
+
+  const end = d.startAt + d.duration;
+  const doneMine = side === "from" ? d.doneFrom : d.doneTo;
+  if (d.doneFrom && d.doneTo) { versusFinishNormally(d); return; }
+  if (now < end) {
+    // pendant le match : sans nouvelles de l'adversaire, il a quitté -> défaite pour lui
+    if (now - versusSeen.at > VERSUS_CFG.STALE_MS) versusForfeit(d, side === "from" ? "to" : "from");
+    return;
+  }
+  if (!doneMine && !versusMarkingDone && now >= end + 400) {
+    versusMarkingDone = true;
+    versusRef(d.id).update({ [side === "from" ? "doneFrom" : "doneTo"]: true }).catch(() => { versusMarkingDone = false; });
+  }
+  // fin de lecture : on attend que l'autre écran ait lui aussi terminé, sinon il a quitté
+  if (now >= end + VERSUS_CFG.STALE_MS) versusForfeit(d, versusChooseLoser(d));
+}
+
+function versusChooseLoser(d) {
+  if (d.doneFrom && !d.doneTo) return "to";
+  if (d.doneTo && !d.doneFrom) return "from";
+  return (d.hbFrom || 0) <= (d.hbTo || 0) ? "from" : "to";   // personne n'a terminé : le premier parti perd
+}
+
+async function versusFinishNormally(d) {
+  if (versusForfeiting) return;
+  versusForfeiting = true;
+  try {
+    const snap = await versusRef(d.id).get();
+    if (snap.exists && snap.data().status === "running") await versusRef(d.id).update({ status: "finished", finishedAt: Date.now() });
+  } catch (e) { versusForfeiting = false; }
+}
+
+async function versusForfeit(d, loserSide) {
+  if (versusForfeiting) return;
+  versusForfeiting = true;
+  try {
+    const snap = await versusRef(d.id).get();
+    const cur = snap.exists ? snap.data() : null;
+    if (!cur || cur.status !== "running") return;
+    const F = VERSUS_CFG.FORFEIT_SCORE;
+    await versusRef(d.id).update({
+      status: "finished", finishedAt: Date.now(), forfeitBy: loserSide === "from" ? cur.fromUid : cur.toUid,
+      result: { fromScore: loserSide === "from" ? 0 : F, toScore: loserSide === "to" ? 0 : F, winner: loserSide === "from" ? "to" : "from" }
+    });
+  } catch (e) { versusForfeiting = false; }
+}
+
+// ---- Résultat : appliqué une seule fois à ce compte ----
+function versusApplyResult(d) {
+  if (versusApplied.has(d.id)) return;
+  versusApplied.add(d.id);
+  const side = versusSide(d), forfeit = !!d.forfeitBy, r = d.result;
+  const myScore = side === "from" ? r.fromScore : r.toScore, oppScore = side === "from" ? r.toScore : r.fromScore;
+  const result = r.winner === "draw" ? "draw" : (r.winner === side ? "win" : "loss");
+  const opponent = side === "from" ? d.to.name : d.from.name;
+
+  versusRecord.played++;
+  if (result === "win") versusRecord.wins++; else if (result === "loss") versusRecord.losses++; else versusRecord.draws++;
+
+  // statistiques des joueurs : seulement si le match est allé à son terme
+  if (!forfeit) {
+    const mine = playerStatsFromArray(side === "from" ? d.statsFrom : d.statsTo);
+    Object.entries(mine).forEach(([key, st]) => {
+      if (!versusPlayerStats[key]) versusPlayerStats[key] = zeroPlayerStats();
+      addPlayerStats(versusPlayerStats[key], st);
+    });
+    versusStatsVersion++;
+  }
+
+  // RUGBIZ : victoire seulement ; pas de gain sur un forfait ; plafond quotidien
+  let reward = 0, rewardNote = "";
+  if (result === "win") {
+    if (forfeit && !VERSUS_CFG.REWARD_ON_FORFEIT) rewardNote = "Victoire par forfait : pas de RUGBIZ.";
+    else {
+      const today = getTodayStr();
+      if (versusRewardState.day !== today) versusRewardState = { day: today, n: 0 };
+      if (versusRewardState.n >= VERSUS_CFG.DAILY_REWARDS_MAX) rewardNote = `Limite atteinte : ${VERSUS_CFG.DAILY_REWARDS_MAX} victoires récompensées par jour.`;
+      else { versusRewardState.n++; reward = VERSUS_CFG.REWARD; coins += reward; }
+    }
+  }
+
+  versusHistory.unshift({ result, myScore, oppScore, opponent, forfeit, reward, at: Date.now() });
+  if (versusHistory.length > 10) versusHistory.length = 10;
+  versusLastResult = { result, myScore, oppScore, opponent, forfeit, reward, rewardNote, forfeitByMe: forfeit && d.forfeitBy === versusMyUid() };
+  versusNotice = "";
+
+  versusStopWatch();
+  versusDoc = null; versusShown = 0; versusActive = null;
+  saveToFirebase();
+  updateCoinsDisplay();
+  updateEquipeLockNote();
+  renderVersusIfVisible();
+}
+
+// ---- Démarrage : retrouver un défi ou un match en cours (reconnexion, rechargement) ----
+async function versusInit() {
+  versusListenIncoming();
+  if (!versusTimer) versusTimer = setInterval(versusTick, 250);
+  if (!versusActive) return;
+  try {
+    const snap = await versusRef(versusActive).get();
+    if (!snap.exists) { versusClear(""); return; }
+    const d = snap.data();
+    if (d.status === "finished") { versusDoc = d; versusApplyResult(d); return; }
+    versusWatch(versusActive);
+  } catch (e) { /* on réessaiera à la prochaine ouverture */ }
+}
+
+function versusReset() {   // déconnexion
+  versusStopWatch();
+  if (versusIncomingUnsub) { versusIncomingUnsub(); versusIncomingUnsub = null; }
+  versusStopLobby();
+  if (versusTimer) { clearInterval(versusTimer); versusTimer = null; }
+  versusDoc = null; versusIncoming = []; versusLobby = []; versusNotice = ""; versusLastResult = null; versusShown = 0;
+  const box = document.getElementById("versus-challenge-modal");
+  if (box) box.remove();
+}
+
+// ---- Défis reçus et joueurs connectés ----
+function versusListenIncoming() {
+  if (versusIncomingUnsub) versusIncomingUnsub();
+  const uid = versusMyUid();
+  if (!uid) return;
+  versusIncomingUnsub = db.collection("versus").where("toUid", "==", uid).where("status", "==", "pending").onSnapshot(snap => {
+    const list = [];
+    snap.forEach(doc => list.push(doc.data()));
+    versusIncoming = list.filter(d => Date.now() < d.expiresAt);
+    versusShowIncoming();
+  }, () => {});
+}
+
+function versusStartLobby() {
+  if (versusLobbyUnsub) return;
+  versusLobbyUnsub = db.collection("presence").onSnapshot(snap => {
+    const now = Date.now(), list = [];
+    snap.forEach(doc => {
+      const dd = doc.data() || {};
+      const ts = dd.lastSeen;
+      const ms = ts && ts.toMillis ? ts.toMillis() : (typeof ts === "number" ? ts : now);
+      if (doc.id !== versusMyUid() && now - ms < VERSUS_CFG.PRESENCE_FRESH_MS) list.push({ uid: doc.id, name: dd.username || "Joueur" });
+    });
+    list.sort((a, b) => a.name.localeCompare(b.name));
+    versusLobby = list;
+    renderVersusLobby();
+  }, () => {});
+}
+
+function versusStopLobby() {
+  if (versusLobbyUnsub) { versusLobbyUnsub(); versusLobbyUnsub = null; }
+}
+// ===== VERSUS : FIN =====
+
+// =========================================================
+// MATCH VERSUS — interface
+// ===== VERSUS UI : DEBUT =====
+// =========================================================
+let matchSubtabsBound = false;
+
+function setupMatchSubtabs() {
+  if (matchSubtabsBound) return;
+  matchSubtabsBound = true;
+  document.querySelectorAll(".match-subtab").forEach(b => b.addEventListener("click", () => setMatchSub(b.dataset.sub)));
+}
+
+function setMatchSub(sub) {
+  matchSub = sub;
+  document.querySelectorAll(".match-subtab").forEach(b => b.classList.toggle("active", b.dataset.sub === sub));
+  const pve = document.getElementById("match-container"), vs = document.getElementById("versus-container");
+  if (pve) pve.classList.toggle("hidden", sub !== "pve");
+  if (vs) vs.classList.toggle("hidden", sub !== "versus");
+  renderMatchTab();
+}
+
+// Affiche le contenu du sous-onglet actif (appelé à l'ouverture de l'onglet Match)
+function renderMatchTab() {
+  if (matchSub === "versus") { versusStartLobby(); renderVersus(); }
+  else { versusStopLobby(); renderMatch(); }
+}
+
+function versusOpenTab() {
+  const nav = document.querySelector('.nav-btn[data-tab="match"]');
+  if (nav) nav.click();
+  setMatchSub("versus");
+}
+
+function versusTabVisible() {
+  const tab = document.getElementById("tab-match");
+  return matchSub === "versus" && !!tab && tab.classList.contains("active");
+}
+function renderVersusIfVisible() { if (versusTabVisible()) renderVersus(); }
+
+// Bandeau « composition verrouillée » dans Mon Équipe
+function updateEquipeLockNote() {
+  const el = document.getElementById("equipe-lock");
+  if (!el) return;
+  el.classList.toggle("hidden", !versusLocked());
+  el.textContent = versusLocked() ? "🔒 Match Versus en cours : ta composition (titulaires, remplaçants et type de banc) est verrouillée jusqu'à la fin du match." : "";
+}
+
+// ---- Défi reçu (fenêtre visible depuis n'importe quel onglet) ----
+function versusShowIncoming() {
+  let box = document.getElementById("versus-challenge-modal");
+  const list = versusIncoming.filter(d => Date.now() < d.expiresAt);
+  if (!list.length) { if (box) box.remove(); return; }
+  if (versusLocked() || matchInProgress) {   // déjà occupé : on prévient l'adversaire
+    list.forEach(d => versusRef(d.id).update({ status: "declined", reason: "busy" }).catch(() => {}));
+    versusIncoming = [];
+    if (box) box.remove();
+    return;
+  }
+  const d = list[0], ready = versusRosterReady();
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "versus-challenge-modal";
+    box.className = "versus-challenge-modal";
+    document.body.appendChild(box);
+  }
+  box.innerHTML = `
+    <div class="versus-challenge-card">
+      <div class="versus-challenge-title">⚔️ Défi Match Versus</div>
+      <p><strong>${escapeHtml(d.from.name)}</strong> te défie ! <span id="versus-challenge-timer" class="versus-timer"></span></p>
+      ${ready.ok
+        ? `<p class="versus-sub">Ta composition actuelle sera utilisée et verrouillée jusqu'à la fin du match.</p>`
+        : `<p class="versus-warn">Ta composition est incomplète (${ready.missing} titulaire${ready.missing > 1 ? "s" : ""} manquant${ready.missing > 1 ? "s" : ""}) : complète « Mon Équipe » pour pouvoir accepter.</p>`}
+      <div class="versus-challenge-actions">
+        <button id="versus-accept-btn" class="admin-btn" ${ready.ok ? "" : "disabled"}>✅ Accepter</button>
+        <button id="versus-decline-btn" class="admin-btn admin-btn-secondary">❌ Refuser</button>
+      </div>
+    </div>`;
+  document.getElementById("versus-accept-btn").onclick = () => versusAccept(d);
+  document.getElementById("versus-decline-btn").onclick = () => versusDecline(d, "refused");
+  versusTickIncoming();
+}
+
+function versusTickIncoming() {
+  if (!versusIncoming.length) return;
+  const now = Date.now(), before = versusIncoming.length;
+  versusIncoming = versusIncoming.filter(d => now < d.expiresAt);
+  if (versusIncoming.length !== before) { versusShowIncoming(); return; }
+  const t = document.getElementById("versus-challenge-timer");
+  if (t) t.textContent = `(${Math.max(0, Math.ceil((versusIncoming[0].expiresAt - now) / 1000))} s)`;
+}
+
+// ---- Sous-onglet « Match Versus » ----
+function versusRecordHtml() {
+  const r = versusRecord;
+  const rows = versusHistory.length === 0
+    ? `<div class="match-history-empty">Aucun match Versus pour l'instant.</div>`
+    : versusHistory.map(m => {
+        const icon = { win: "🏆", draw: "🤝", loss: "❌" }[m.result], label = { win: "Victoire", draw: "Nul", loss: "Défaite" }[m.result];
+        const cls = { win: "match-history-win", draw: "match-history-draw", loss: "match-history-loss" }[m.result];
+        const extra = [m.forfeit ? "forfait" : "", m.reward ? `+${m.reward} RUGBIZ` : ""].filter(Boolean).join(" · ");
+        return `<div class="match-history-row ${cls}"><span class="match-history-icon">${icon}</span>
+          <span class="match-history-label">${label} <span class="match-history-opp">vs ${escapeHtml(m.opponent)}${extra ? " · " + extra : ""}</span></span>
+          <span class="match-history-score">${m.myScore} - ${m.oppScore}</span></div>`;
+      }).join("");
+  return `
+    <div class="match-history-title">Bilan Versus</div>
+    <div class="match-stats-grid">
+      <div class="match-stat-box"><div class="match-stat-value">${r.played}</div><div class="match-stat-label">Joués</div></div>
+      <div class="match-stat-box match-stat-win"><div class="match-stat-value">${r.wins}</div><div class="match-stat-label">Victoires</div></div>
+      <div class="match-stat-box match-stat-draw"><div class="match-stat-value">${r.draws}</div><div class="match-stat-label">Nuls</div></div>
+      <div class="match-stat-box match-stat-loss"><div class="match-stat-value">${r.losses}</div><div class="match-stat-label">Défaites</div></div>
+    </div>
+    <div class="match-history-title">Derniers matchs</div>
+    <div class="match-history-list">${rows}</div>`;
+}
+
+function versusResultHtml() {
+  const r = versusLastResult;
+  if (!r) return "";
+  const title = { win: "🏆 Victoire !", draw: "🤝 Match nul", loss: "❌ Défaite" }[r.result];
+  const cls = { win: "match-result-win", draw: "match-result-draw", loss: "match-result-lose" }[r.result];
+  let line = "";
+  if (r.forfeit) line = r.forfeitByMe ? "Tu as quitté la partie : défaite par forfait." : `${escapeHtml(r.opponent)} a quitté la partie : victoire par forfait.`;
+  if (r.reward) line += `${line ? "<br>" : ""}+${r.reward} <span class="rubiz-symbol"></span> RUGBIZ gagnés !`;
+  else if (r.rewardNote) line += `${line ? "<br>" : ""}${escapeHtml(r.rewardNote)}`;
+  return `<div class="match-result"><div class="match-result-title ${cls}">${title}</div>
+    <div class="match-result-score">${r.myScore} - ${r.oppScore}</div>
+    <div class="match-result-reward" style="display:block">contre ${escapeHtml(r.opponent)}${line ? "<br>" + line : ""}</div>
+    <button id="versus-result-close" class="banc-btn" style="margin-top:.6rem">OK</button></div>`;
+}
+
+function versusLobbyHtml(ready) {
+  return `
+    <div class="versus-ready ${ready.ok ? "ok" : "warn"}">
+      ${ready.ok
+        ? `✅ Ton équipe est prête : 15/15 titulaires · banc ${escapeHtml(bancLabel(currentBanc))} (${ready.benchFilled}/${ready.benchTotal} remplaçants)`
+        : `⚠️ Composition incomplète : il te manque ${ready.missing} titulaire${ready.missing > 1 ? "s" : ""} dans « Mon Équipe ».`}
+      <div class="versus-sub">Prépare tes titulaires, tes remplaçants et ton type de banc à l'avance : une fois le défi lancé, plus rien ne peut être modifié.</div>
+    </div>
+    <div class="versus-lobby-title">Joueurs connectés</div>
+    <div id="versus-lobby" class="versus-lobby"></div>`;
+}
+
+function renderVersusLobby() {
+  const box = document.getElementById("versus-lobby");
+  if (!box) return;
+  const ready = versusRosterReady();
+  box.innerHTML = versusLobby.length === 0
+    ? `<div class="match-history-empty">Aucun autre joueur connecté pour l'instant.<br>Invite un ami à ouvrir le jeu !</div>`
+    : versusLobby.map(p => `<div class="versus-player"><span class="versus-player-name">🟢 ${escapeHtml(p.name)}</span>
+        <button class="admin-btn versus-challenge-btn" data-uid="${escapeHtml(p.uid)}" data-name="${escapeHtml(p.name)}" ${ready.ok ? "" : "disabled"}>⚔️ Défier</button></div>`).join("");
+  box.querySelectorAll(".versus-challenge-btn").forEach(b => b.addEventListener("click", () => versusSendChallenge(b.dataset.uid, b.dataset.name)));
+}
+
+function versusLineupHtml(roster, title, who) {
+  const cfg = BANC_CONFIGS[roster.banc];
+  const benchSlot = id => (cfg && cfg.slots.find(s => s.id === id)) || { num: "" };
+  const tiles = (list, slotOf) => list.map(e => `<div class="match-lineup-slot">${buildMiniCard({ ...e.p, _snap: true }, slotOf(e.id))}</div>`).join("");
+  return `<div class="match-lineup-col">
+    <div class="match-lineup-title ${who === "me" ? "match-lineup-title-user" : "match-lineup-title-cpu"}">${escapeHtml(title)} (${escapeHtml(bancLabel(roster.banc))})</div>
+    <div class="match-lineup-subtitle">Titulaires</div>
+    <div class="match-lineup-grid">${tiles(roster.titulaires, id => EQUIPE_SLOTS.find(s => s.id === id) || { num: "" })}</div>
+    <div class="match-lineup-subtitle">Remplaçants</div>
+    <div class="match-lineup-grid">${tiles(roster.bench, benchSlot)}</div></div>`;
+}
+
+function versusActiveHtml(d) {
+  const side = versusSide(d), me = versusMyName(), opp = side === "from" ? d.to.name : d.from.name;
+  if (d.status === "pending") {
+    return `<div class="versus-state">⏳ Défi envoyé à <strong>${escapeHtml(opp)}</strong>… <span id="versus-wait" class="versus-timer"></span>
+      <div class="versus-sub">Ta composition est verrouillée le temps du défi.</div>
+      <button id="versus-cancel-btn" class="admin-btn admin-btn-secondary" style="margin-top:.8rem">Annuler le défi</button></div>`;
+  }
+  if (d.status === "accepted") {
+    return `<div class="versus-state">🤝 ${side === "from" ? `<strong>${escapeHtml(opp)}</strong> a accepté ton défi` : `Tu as accepté le défi de <strong>${escapeHtml(opp)}</strong>`} — préparation du match…</div>`;
+  }
+  // match en cours
+  const mine = side === "from" ? d.rosterFrom : d.rosterTo, theirs = side === "from" ? d.rosterTo : d.rosterFrom;
+  const rating = r => computeTeamRating(versusRosterLists(r).titulaires);
+  return `
+    <div class="match-setup">
+      <div class="match-team-card match-team-user"><div class="match-team-label">Ton équipe</div><div class="match-team-name">${escapeHtml(me)}</div><div class="match-team-rating">Collectif : ${rating(mine)}</div></div>
+      <div class="match-vs">VS</div>
+      <div class="match-team-card match-team-cpu"><div class="match-team-label">Adversaire</div><div class="match-team-name">${escapeHtml(opp)}</div><div class="match-team-rating">Collectif : ${rating(theirs)}</div></div>
+    </div>
+    <div id="versus-countdown" class="versus-state versus-countdown"></div>
+    <div id="versus-log" class="match-log"></div>
+    <div class="match-lineups">${versusLineupHtml(mine, me, "me")}${versusLineupHtml(theirs, opp, "opp")}</div>`;
+}
+
+function renderVersusWaitTimer(d) {
+  const el = document.getElementById("versus-wait");
+  if (el) el.textContent = `(${Math.max(0, Math.ceil((d.expiresAt - Date.now()) / 1000))} s)`;
+}
+
+// Met à jour le score et le commentaire du match en cours (sans tout redessiner)
+function renderVersusLive() {
+  const d = versusDoc;
+  const log = document.getElementById("versus-log");
+  if (!d || d.status !== "running" || !log) return;
+  const side = versusSide(d), mineTeam = side === "from" ? "user" : "cpu", oppTeam = side === "from" ? "cpu" : "user";
+  const me = versusMyName(), opp = side === "from" ? d.to.name : d.from.name;
+  const cd = document.getElementById("versus-countdown"), left = d.startAt - Date.now();
+  if (cd) cd.textContent = left > 0 ? `Coup d'envoi dans ${Math.ceil(left / 1000)} s…` : "";
+  let myPts = 0, oppPts = 0, field = null;
+  const lines = [];
+  for (let i = 0; i < versusShown && i < d.events.length; i++) {
+    const e = d.events[i];
+    if (e.points) { if (e.team === mineTeam) myPts += e.points; else oppPts += e.points; }
+    if (e.field) field = e.field;
+    const cls = e.team === mineTeam ? "match-log-user" : (e.team === oppTeam ? "match-log-cpu" : "");
+    lines.push(`<div class="match-log-line ${cls}${e.isSub ? " match-log-sub" : ""}"><span class="match-log-minute">${e.minute}'</span> ${e.text}</div>`);
+  }
+  const size = d.rosterFrom.titulaires.length;
+  const fm = field && field[mineTeam] < size ? ` <span class="match-live-field">(${field[mineTeam]})</span>` : "";
+  const fo = field && field[oppTeam] < size ? ` <span class="match-live-field">(${field[oppTeam]})</span>` : "";
+  log.innerHTML = `<div class="match-live-score"><span class="match-live-team">${escapeHtml(me)}${fm}</span>
+    <span class="match-live-points">${myPts}</span><span class="match-live-sep">-</span><span class="match-live-points">${oppPts}</span>
+    <span class="match-live-team">${escapeHtml(opp)}${fo}</span></div>${lines.join("")}`;
+  log.scrollTop = log.scrollHeight;
+}
+
+function renderVersus() {
+  const c = document.getElementById("versus-container");
+  if (!c) return;
+  const d = versusDoc, active = d && (d.status === "pending" || d.status === "accepted" || d.status === "running");
+  c.innerHTML = `
+    ${versusNotice ? `<div class="match-conditions-note">${escapeHtml(versusNotice)} <button id="versus-notice-close" class="versus-x" title="Fermer">✕</button></div>` : ""}
+    ${!active && versusLastResult ? versusResultHtml() : ""}
+    <div class="match-top-row">
+      <div class="match-main-col">${active ? versusActiveHtml(d) : versusLobbyHtml(versusRosterReady())}</div>
+      <div class="match-history-panel">${versusRecordHtml()}</div>
+    </div>
+    <div id="versus-stats" class="equipe-stats"></div>`;
+  const close = document.getElementById("versus-notice-close");
+  if (close) close.onclick = () => { versusNotice = ""; renderVersus(); };
+  const rc = document.getElementById("versus-result-close");
+  if (rc) rc.onclick = () => { versusLastResult = null; renderVersus(); };
+  const cancel = document.getElementById("versus-cancel-btn");
+  if (cancel) cancel.onclick = versusCancelChallenge;
+  if (!active) renderVersusLobby();
+  if (d && d.status === "pending") renderVersusWaitTimer(d);
+  if (d && d.status === "running") renderVersusLive();
+  renderVersusStatsTable();
+}
+// ===== VERSUS UI : FIN =====
 
 // ---------------------------------------------------------
 // PANNEAU ADMIN (ChocoDeLaVega uniquement)

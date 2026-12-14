@@ -177,6 +177,7 @@ const db = firebase.firestore();
           <button id="banc-7-1-btn" class="banc-btn">7-1</button>
           <button id="banc-8-0-btn" class="banc-btn" title="8 avants, aucun trois-quarts">8-0 💣 Bomb Squad</button>
         </div>
+        <div id="equipe-lock" class="equipe-lock hidden"></div>
         <div id="equipe-stats" class="equipe-stats"></div>
         <div id="pitch-container"></div>
       </section>
@@ -186,7 +187,12 @@ const db = firebase.firestore();
         <div class="section-header">
           <h1 class="section-title">Match</h1>
         </div>
+        <div class="match-subtabs">
+          <button class="match-subtab active" data-sub="pve">⚔️ Match</button>
+          <button class="match-subtab" data-sub="versus">🆚 Match Versus</button>
+        </div>
         <div id="match-container"></div>
+        <div id="versus-container" class="hidden"></div>
       </section>
 
       <!-- ===== ONGLET ALBUM ===== -->
