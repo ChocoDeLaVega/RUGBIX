@@ -171,6 +171,7 @@ let isSavingLocally = false; // évite de re-déclencher un rendu pendant qu'on 
 const PRESENCE_HEARTBEAT_MS = 25000;  // rafraîchit toutes les 25s
 const PRESENCE_STALE_MS = 60000;      // considéré hors ligne après 60s sans heartbeat
 let presenceInterval = null;
+let presenceWriteError = "";   // non vide si Firestore refuse d'enregistrer ta présence (règles)
 let presenceListenerUnsubscribe = null;
 
 async function writePresence(username) {
@@ -180,7 +181,9 @@ async function writePresence(username) {
       username,
       lastSeen: firebase.firestore.FieldValue.serverTimestamp()
     });
+    presenceWriteError = "";
   } catch(e) {
+    presenceWriteError = (e && e.code) || (e && e.message) || "erreur";
     console.warn("Présence non écrite:", e.message);
   }
 }
@@ -4005,7 +4008,7 @@ const VERSUS_CFG = Object.assign({
   REWARD: 300,             // RUGBIZ gagnés par victoire
   REWARD_ON_FORFEIT: false,// une victoire par forfait rapporte-t-elle des RUGBIZ ? (non : évite les échanges entre deux comptes)
   DAILY_REWARDS_MAX: 5,    // victoires récompensées par jour (même jour de référence que les packs quotidiens)
-  PRESENCE_FRESH_MS: 60000 // un joueur est « connecté » s'il a donné signe de vie dans ce délai
+  PRESENCE_FRESH_MS: 90000 // un joueur est « connecté » s'il a donné signe de vie dans ce délai (sa présence est renouvelée toutes les 25 s)
 }, (typeof window !== "undefined" && window.__VERSUS_CFG) || {});
 
 // ---- État (une partie des données est enregistrée dans le compte : voir saveData) ----
@@ -4027,6 +4030,9 @@ let versusSimulating = false, versusForfeiting = false, versusMarkingDone = fals
 let versusShown = 0;                      // nombre de lignes de commentaire déjà affichées
 let versusIncoming = [];                  // défis reçus en attente
 let versusLobby = [];                     // joueurs connectés
+let versusLobbyError = "";                // lecture de la liste impossible (règles Firestore...)
+let versusRulesError = "";                // écoute des défis impossible (règles Firestore...)
+let versusLobbyInfo = { seen: 0, self: 0, stale: 0 };   // ce que le jeu a lu dans « presence »
 let versusNotice = "";                    // message affiché (refus, expiration...)
 let versusLastResult = null;              // dernier résultat, affiché jusqu'au prochain défi
 const versusApplied = new Set();
@@ -4091,6 +4097,11 @@ function simulateVersus(d) {
 }
 
 // ---- Défi ----
+function versusErrorText(e, what) {
+  if (e && e.code === "permission-denied") return `Impossible ${what} : les règles Firestore refusent l'accès à la collection « versus ».`;
+  return `Impossible ${what} : ${e && e.message ? e.message : "erreur"}`;
+}
+
 function versusStatusMessage(d) {
   const side = versusSide(d), opp = side === "from" ? d.to.name : d.from.name;
   if (d.status === "declined") {
@@ -4115,7 +4126,7 @@ async function versusSendChallenge(uid, name) {
   };
   versusNotice = ""; versusLastResult = null;
   try { await versusRef(id).set(d); }
-  catch (e) { versusNotice = "Impossible d'envoyer le défi : " + e.message; renderVersusIfVisible(); return; }
+  catch (e) { versusNotice = versusErrorText(e, "d'envoyer le défi"); renderVersusIfVisible(); return; }
   versusActive = id;
   saveToFirebase();
   versusWatch(id);
@@ -4138,7 +4149,7 @@ async function versusAccept(d) {
     const cur = snap.exists ? snap.data() : null;
     if (!cur || cur.status !== "pending" || Date.now() > cur.expiresAt) { versusNotice = "Ce défi n'est plus valable."; versusIncoming = []; versusShowIncoming(); renderVersusIfVisible(); return; }
     await versusRef(d.id).update({ status: "accepted", acceptedAt: Date.now(), rosterTo: buildVersusRoster(), hbTo: Date.now() });
-  } catch (e) { versusNotice = "Impossible d'accepter le défi : " + e.message; renderVersusIfVisible(); return; }
+  } catch (e) { versusNotice = versusErrorText(e, "d'accepter le défi"); renderVersusIfVisible(); return; }
   versusActive = d.id; versusNotice = ""; versusLastResult = null;
   saveToFirebase();
   versusWatch(d.id);
@@ -4357,27 +4368,45 @@ function versusListenIncoming() {
   const uid = versusMyUid();
   if (!uid) return;
   versusIncomingUnsub = db.collection("versus").where("toUid", "==", uid).where("status", "==", "pending").onSnapshot(snap => {
+    versusRulesError = "";
     const list = [];
     snap.forEach(doc => list.push(doc.data()));
     versusIncoming = list.filter(d => Date.now() < d.expiresAt);
     versusShowIncoming();
-  }, () => {});
+  }, err => {
+    versusRulesError = (err && err.code === "permission-denied") ? "denied" : ((err && err.message) || "erreur");
+    renderVersusIfVisible();
+  });
 }
 
 function versusStartLobby() {
   if (versusLobbyUnsub) return;
   versusLobbyUnsub = db.collection("presence").onSnapshot(snap => {
-    const now = Date.now(), list = [];
-    snap.forEach(doc => {
-      const dd = doc.data() || {};
-      const ts = dd.lastSeen;
-      const ms = ts && ts.toMillis ? ts.toMillis() : (typeof ts === "number" ? ts : now);
-      if (doc.id !== versusMyUid() && now - ms < VERSUS_CFG.PRESENCE_FRESH_MS) list.push({ uid: doc.id, name: dd.username || "Joueur" });
+    const docs = [];
+    snap.forEach(doc => docs.push({ id: doc.id, d: doc.data() || {} }));
+    const msOf = ts => (ts && ts.toMillis ? ts.toMillis() : (typeof ts === "number" ? ts : null));
+    // Référence = l'heure la plus récente vue sur le serveur (ta propre présence est renouvelée toutes les 25 s) :
+    // aucun écart avec l'horloge de ton appareil ne peut faire passer les autres joueurs pour inactifs.
+    const times = docs.map(x => msOf(x.d.lastSeen)).filter(x => x !== null);
+    const ref = times.length ? Math.max(...times) : Date.now();
+    let stale = 0, self = 0;
+    const list = [];
+    docs.forEach(({ id, d }) => {
+      if (id === versusMyUid()) { self++; return; }
+      const ms = msOf(d.lastSeen);
+      if (ms !== null && ref - ms >= VERSUS_CFG.PRESENCE_FRESH_MS) { stale++; return; }
+      list.push({ uid: id, name: d.username || "Joueur" });
     });
     list.sort((a, b) => a.name.localeCompare(b.name));
     versusLobby = list;
+    versusLobbyInfo = { seen: docs.length, self, stale };
+    versusLobbyError = "";
     renderVersusLobby();
-  }, () => {});
+  }, err => {
+    versusLobby = [];
+    versusLobbyError = (err && err.code === "permission-denied") ? "denied" : ((err && err.message) || "erreur");
+    renderVersusLobby();
+  });
 }
 
 function versusStopLobby() {
@@ -4528,14 +4557,32 @@ function versusLobbyHtml(ready) {
     <div id="versus-lobby" class="versus-lobby"></div>`;
 }
 
+function versusLobbyProblemHtml() {
+  const warn = t => `<div class="versus-ready warn">⚠️ ${t}</div>`;
+  let html = "";
+  if (versusLobbyError === "denied") html += warn("Le jeu n'a pas le droit de lire la liste des joueurs connectés : les règles Firestore refusent l'accès à la collection « presence ». Il faut les compléter dans la console Firebase.");
+  else if (versusLobbyError) html += warn(`Impossible de lire la liste des joueurs connectés (${escapeHtml(versusLobbyError)}).`);
+  if (presenceWriteError) html += warn(`Ta propre présence n'est pas enregistrée (${escapeHtml(presenceWriteError)}) : les autres joueurs ne peuvent pas te voir. Vérifie les règles Firestore de la collection « presence ».`);
+  if (versusRulesError) html += warn(`Les défis reçus ne peuvent pas être écoutés (${versusRulesError === "denied" ? "règles Firestore : accès refusé à la collection « versus »" : escapeHtml(versusRulesError)}) : tu ne verrais pas les défis qu'on t'envoie.`);
+  return html;
+}
+
 function renderVersusLobby() {
   const box = document.getElementById("versus-lobby");
   if (!box) return;
   const ready = versusRosterReady();
-  box.innerHTML = versusLobby.length === 0
-    ? `<div class="match-history-empty">Aucun autre joueur connecté pour l'instant.<br>Invite un ami à ouvrir le jeu !</div>`
-    : versusLobby.map(p => `<div class="versus-player"><span class="versus-player-name">🟢 ${escapeHtml(p.name)}</span>
+  const problems = versusLobbyProblemHtml();
+  let list;
+  if (versusLobby.length) {
+    list = versusLobby.map(p => `<div class="versus-player"><span class="versus-player-name">🟢 ${escapeHtml(p.name)}</span>
         <button class="admin-btn versus-challenge-btn" data-uid="${escapeHtml(p.uid)}" data-name="${escapeHtml(p.name)}" ${ready.ok ? "" : "disabled"}>⚔️ Défier</button></div>`).join("");
+  } else if (!versusLobbyError) {
+    const i = versusLobbyInfo;
+    list = `<div class="match-history-empty">Aucun autre joueur connecté pour l'instant.
+      <div class="versus-sub">Présences lues : ${i.seen} (toi : ${i.self ? "oui" : "non"}${i.stale ? `, inactives : ${i.stale}` : ""}).<br>
+      Pour tester seul, connecte-toi avec un <strong>second compte</strong> : le même compte ouvert dans deux onglets ne compte pas comme un autre joueur.</div></div>`;
+  } else list = "";
+  box.innerHTML = problems + list;
   box.querySelectorAll(".versus-challenge-btn").forEach(b => b.addEventListener("click", () => versusSendChallenge(b.dataset.uid, b.dataset.name)));
 }
 
