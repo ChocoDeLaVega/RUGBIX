@@ -384,7 +384,7 @@ const db = firebase.firestore();
 </div>
 
 <script src="data.js"></script>
-<script src="photos.js"></script>
+<script>document.write('<script src="photos.js?t=' + Date.now() + '"><\/script>');</script>
 <script src="script.js"></script>
 </body>
 </html>

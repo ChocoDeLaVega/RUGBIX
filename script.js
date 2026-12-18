@@ -2062,6 +2062,66 @@ function getPlayerPhoto(player) {
   return null;
 }
 
+// Ressemblance entre deux noms (0 à 1) : sert à repérer une faute de frappe dans un nom de joueur
+function nameSimilarity(a, b) {
+  const grams = t => { const g = new Map(); for (let i = 0; i < t.length - 1; i++) { const x = t.slice(i, i + 2); g.set(x, (g.get(x) || 0) + 1); } return g; };
+  const ga = grams(a), gb = grams(b);
+  let inter = 0;
+  ga.forEach((n, k) => { inter += Math.min(n, gb.get(k) || 0); });
+  return (2 * inter) / Math.max(1, (a.length - 1) + (b.length - 1));
+}
+
+// Diagnostic des photos (Admin) : photos.js à jour ? dossier photos/ en place ? chaque joueur ajouté a-t-il sa photo ?
+async function runPhotoDiagnostic(out) {
+  if (!out) return;
+  out.innerHTML = `<div class="photo-diag-line">Analyse en cours…</div>`;
+  const manifest = typeof PLAYER_PHOTOS !== "undefined" ? PLAYER_PHOTOS : {};
+  const urls = Object.values(manifest);
+  const loads = url => new Promise(resolve => {
+    const img = new Image();
+    const t = setTimeout(() => resolve(false), 8000);
+    img.onload = () => { clearTimeout(t); resolve(true); };
+    img.onerror = () => { clearTimeout(t); resolve(false); };
+    img.src = url + (String(url).includes("?") ? "&" : "?") + "diag=" + Date.now();   // contourne le cache
+  });
+  const line = (ok, html) => `<div class="photo-diag-line ${ok === true ? "ok" : ok === false ? "ko" : ""}">${ok === true ? "✅" : ok === false ? "❌" : "ℹ️"} ${html}</div>`;
+  const rows = [];
+
+  rows.push(line(urls.length ? null : false, `<strong>photos.js</strong> : ${urls.length} photo${urls.length > 1 ? "s" : ""} déclarée${urls.length > 1 ? "s" : ""}.${urls.length ? "" : " Le fichier photos.js est absent ou vide."}`));
+  let witnessOk = true;
+  if (urls.length) {
+    witnessOk = await loads(urls[0]);
+    rows.push(line(witnessOk, witnessOk
+      ? `Dossier <strong>photos/</strong> : accessible (image test « ${escapeHtml(String(urls[0]).split("?")[0])} » chargée).`
+      : `Dossier <strong>photos/</strong> : l'image test « ${escapeHtml(String(urls[0]).split("?")[0])} » est introuvable. Le contenu de photos.zip doit être dézippé dans un dossier <strong>photos</strong> placé à côté de index.html (et non dans photos/photos/).`));
+  }
+
+  // joueurs créés depuis l'Admin
+  let added = [];
+  try { const doc = await db.collection("playersOverrides").doc("data").get(); added = (doc.exists && doc.data().added) || []; } catch (e) { /* lecture impossible */ }
+  rows.push(line(null, `<strong>Joueurs ajoutés depuis l'Admin</strong> : ${added.length}.`));
+  let okCount = 0;
+  for (const a of added) {
+    const p = PLAYERS.find(x => getCardKey(x) === getCardKey(a)) || a;
+    const key = photoKey(p.name), url = getPlayerPhoto(p);
+    if (!url) {
+      let best = null, bestScore = 0;
+      Object.keys(manifest).forEach(k => { const sc = nameSimilarity(key, k); if (sc > bestScore) { bestScore = sc; best = k; } });
+      const hint = best && bestScore >= 0.75 ? ` Nom proche dans photos.js : « ${escapeHtml(best)} » : vérifie l'orthographe du nom du joueur.` : " Aucune photo de ce nom dans photos.js : photos.js n'est peut-être pas à jour, ou la photo n'a jamais été envoyée.";
+      rows.push(line(false, `<strong>${escapeHtml(p.name)}</strong> : pas de photo pour la clé « ${escapeHtml(key)} ».${hint}`));
+    } else if (!(await loads(url))) {
+      rows.push(line(false, `<strong>${escapeHtml(p.name)}</strong> : photo déclarée (${escapeHtml(String(url).split("?")[0])}) mais le fichier est introuvable ou illisible.`));
+    } else { okCount++; }
+  }
+  if (added.length) rows.push(line(okCount === added.length, `${okCount} / ${added.length} joueurs ajoutés ont leur photo qui se charge.`));
+
+  // joueurs de la base sans photo
+  const without = [...new Map(PLAYERS.map(p => [getCardKey(p), p])).values()].filter(p => !getPlayerPhoto(p));
+  rows.push(line(null, `Joueurs sans photo au total : ${without.length}${without.length ? ` (${without.slice(0, 8).map(p => escapeHtml(p.name)).join(", ")}${without.length > 8 ? "…" : ""})` : ""}.`));
+  rows.push(`<div class="photo-diag-line">Rappel : les photos s'affichent sur les grandes cartes (Mon Club, Album, ouverture des packs), pas sur les petites cartes du terrain ni des compositions de match.</div>`);
+  out.innerHTML = rows.join("");
+}
+
 function photoImgHtml(player, cls) {
   const url = getPlayerPhoto(player);
   if (!url) return "";
@@ -4780,6 +4840,10 @@ async function renderAdmin() {
 
       <div class="admin-card admin-card-full">
         <h3>⚽ Base de données joueurs</h3>
+        <div class="photo-diag">
+          <button id="admin-photo-diag-btn" class="admin-btn admin-btn-secondary">📷 Diagnostic photos</button>
+          <div id="admin-photo-diag-out" class="photo-diag-out"></div>
+        </div>
         <div class="admin-db-tabs">
           <button class="admin-db-tab active" id="admin-tab-add">➕ Ajouter</button>
           <button class="admin-db-tab" id="admin-tab-remove">🗑️ Supprimer</button>
@@ -5287,6 +5351,8 @@ function bindAdminEvents() {
   };
 
   // Ajouter joueur (prénom + nom + clubs + sous-stats)
+  document.getElementById("admin-photo-diag-btn").onclick = () => runPhotoDiagnostic(document.getElementById("admin-photo-diag-out"));
+
   document.getElementById("admin-add-player-btn").onclick = async () => {
     const firstname = document.getElementById("new-player-firstname").value.trim();
     const lastname  = document.getElementById("new-player-lastname").value.trim();

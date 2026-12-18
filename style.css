@@ -4058,3 +4058,11 @@ textarea.contact-input {
 
 /* Le bandeau de score reste collé au bord haut du journal (le journal a 1rem de marge intérieure) */
 .match-log .match-live-score { top: -1rem; }
+
+/* ===== DIAGNOSTIC PHOTOS (Admin) ===== */
+.photo-diag { margin-bottom: 1rem; }
+.photo-diag-out { margin-top: 0.6rem; }
+.photo-diag-out:empty { display: none; }
+.photo-diag-line { margin-bottom: 0.4rem; padding: 0.5rem 0.75rem; font-size: 0.78rem; line-height: 1.5; color: rgba(255,255,255,0.8); background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; }
+.photo-diag-line.ok { border-color: rgba(5,223,114,0.35); }
+.photo-diag-line.ko { color: #ffcf8a; background: rgba(255,170,0,0.08); border-color: rgba(255,170,0,0.4); }
