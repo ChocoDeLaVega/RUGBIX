@@ -4055,12 +4055,19 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
 //
 // Déroulement : défi (document « versus/<id> » dans Firestore) -> acceptation -> l'hôte (celui qui a lancé le défi)
 // simule le match UNE fois et l'enregistre -> les deux écrans rejouent le même commentaire au même moment.
-// Chaque écran envoie un « battement de cœur » ; sans nouvelles de l'adversaire pendant STALE_MS, il a quitté :
-// défaite automatique (28-0 pour l'autre). Le résultat est appliqué une seule fois à chaque compte.
+//
+// HORLOGE COMMUNE : les deux appareils n'ont jamais exactement la même heure. Toutes les dates du match (coup d'envoi,
+// durée de validité du défi, battements de cœur) sont donc exprimées en HEURE DU SERVEUR : chaque appareil mesure son
+// écart avec le serveur Firebase (versusMeasureClock) et lit le match sur cette horloge commune.
+//
+// ABANDON : chaque écran envoie un « battement de cœur » toutes les HB_MS. Un joueur n'est déclaré parti que si son
+// battement n'a PAS changé pendant STALE_MS, mesuré sur l'horloge de l'appareil qui observe (aucun écart d'horloge possible).
+// Un joueur encore en ligne n'est jamais mis en défaite : on attend qu'il ait terminé de regarder le match.
 // =========================================================
 const VERSUS_CFG = Object.assign({
   HB_MS: 4000,             // battement de cœur envoyé pendant un défi ou un match
-  STALE_MS: 12000,         // sans nouvelles de l'adversaire pendant ce délai : il a quitté la partie
+  STALE_MS: 15000,         // sans nouveau battement de l'adversaire pendant ce délai : il a quitté la partie
+  HARD_CAP_MS: 60000,      // fin du match + ce délai : si l'adversaire est toujours en ligne, le résultat normal est validé
   EXPIRE_MS: 60000,        // durée de validité d'un défi
   START_DELAY_MS: 4000,    // délai avant le coup d'envoi (les deux écrans démarrent ensemble)
   DELAY_SCALE: 1,          // 1 = vitesse normale du commentaire
@@ -4084,7 +4091,7 @@ let versusUnsub = null;                   // écoute du document
 let versusIncomingUnsub = null;           // écoute des défis reçus
 let versusLobbyUnsub = null;              // écoute des joueurs connectés
 let versusTimer = null;                   // horloge : battement, lecture du match, délais
-let versusSeen = { value: null, at: 0 };  // dernier battement de l'adversaire observé (et quand)
+let versusSeen = { value: null, at: 0 };  // dernier battement de l'adversaire observé (et quand, sur l'horloge de CET appareil)
 let versusLastHb = 0;
 let versusSimulating = false, versusForfeiting = false, versusMarkingDone = false;
 let versusShown = 0;                      // nombre de lignes de commentaire déjà affichées
@@ -4095,6 +4102,8 @@ let versusRulesError = "";                // écoute des défis impossible (règ
 let versusLobbyInfo = { seen: 0, self: 0, stale: 0 };   // ce que le jeu a lu dans « presence »
 let versusNotice = "";                    // message affiché (refus, expiration...)
 let versusLastResult = null;              // dernier résultat, affiché jusqu'au prochain défi
+let versusServerOffset = 0;               // heure du serveur - heure de cet appareil (ms)
+let versusClockInfo = null;               // dernière mesure : { offset, rtt }
 const versusApplied = new Set();
 let matchSub = "pve";                     // sous-onglet de « Match » : "pve" (contre l'IA) ou "versus"
 
@@ -4104,6 +4113,30 @@ const versusRef = id => db.collection("versus").doc(id);
 const versusSide = d => (d.fromUid === versusMyUid() ? "from" : "to");
 // Tant qu'un défi ou un match est en cours, la composition (titulaires, remplaçants, type de banc) est verrouillée
 function versusLocked() { return !!versusActive; }
+
+// ---- Horloge commune (heure du serveur) ----
+const versusNow = () => Date.now() + versusServerOffset;
+
+// Mesure l'écart entre l'horloge de cet appareil et celle du serveur Firebase (3 essais, on garde le plus rapide)
+async function versusMeasureClock() {
+  const uid = versusMyUid();
+  if (!uid) return;
+  const ref = db.collection("versus").doc("clock-" + uid);
+  let best = null;
+  const measure = async () => {
+    for (let i = 0; i < 3; i++) {
+      const t0 = Date.now();
+      await ref.set({ uid, at: firebase.firestore.FieldValue.serverTimestamp() });
+      const snap = await ref.get({ source: "server" });
+      const t1 = Date.now();
+      const ts = snap.exists ? snap.data().at : null;
+      const ms = ts && ts.toMillis ? ts.toMillis() : null;
+      if (ms !== null && (!best || t1 - t0 < best.rtt)) best = { rtt: t1 - t0, offset: ms - Math.round((t0 + t1) / 2) };
+    }
+  };
+  try { await Promise.race([measure(), new Promise((_, rej) => setTimeout(() => rej(new Error("délai dépassé")), 4000))]); } catch (e) { /* on garde la meilleure mesure obtenue, sinon l'ancienne */ }
+  if (best) { versusServerOffset = best.offset; versusClockInfo = best; }
+}
 
 // ---- Compositions ----
 function snapPlayer(p) {
@@ -4178,7 +4211,8 @@ async function versusSendChallenge(uid, name) {
   if (versusLocked() || matchInProgress) { versusNotice = "Tu as déjà un match ou un défi en cours."; renderVersusIfVisible(); return; }
   const ready = versusRosterReady();
   if (!ready.ok) { versusNotice = `Ta composition est incomplète : il te manque ${ready.missing} titulaire${ready.missing > 1 ? "s" : ""} dans « Mon Équipe ».`; renderVersusIfVisible(); return; }
-  const me = versusMyUid(), now = Date.now();
+  await versusMeasureClock();
+  const me = versusMyUid(), now = versusNow();
   const id = now.toString(36) + "-" + me.slice(0, 6);
   const d = {
     id, fromUid: me, toUid: uid, participants: [me, uid], from: { uid: me, name: versusMyName() }, to: { uid, name },
@@ -4204,11 +4238,12 @@ async function versusAccept(d) {
   const ready = versusRosterReady();
   if (!ready.ok) { versusDecline(d, "team_incomplete"); versusNotice = "Ton adversaire a été prévenu : ta composition est incomplète."; renderVersusIfVisible(); return; }
   if (versusLocked() || matchInProgress) { versusDecline(d, "busy"); return; }
+  await versusMeasureClock();
   try {
     const snap = await versusRef(d.id).get();
     const cur = snap.exists ? snap.data() : null;
-    if (!cur || cur.status !== "pending" || Date.now() > cur.expiresAt) { versusNotice = "Ce défi n'est plus valable."; versusIncoming = []; versusShowIncoming(); renderVersusIfVisible(); return; }
-    await versusRef(d.id).update({ status: "accepted", acceptedAt: Date.now(), rosterTo: buildVersusRoster(), hbTo: Date.now() });
+    if (!cur || cur.status !== "pending" || versusNow() > cur.expiresAt) { versusNotice = "Ce défi n'est plus valable."; versusIncoming = []; versusShowIncoming(); renderVersusIfVisible(); return; }
+    await versusRef(d.id).update({ status: "accepted", acceptedAt: versusNow(), rosterTo: buildVersusRoster(), hbTo: versusNow() });
   } catch (e) { versusNotice = versusErrorText(e, "d'accepter le défi"); renderVersusIfVisible(); return; }
   versusActive = d.id; versusNotice = ""; versusLastResult = null;
   saveToFirebase();
@@ -4253,7 +4288,7 @@ function versusOnDoc(d) {
   const prev = versusDoc;
   versusDoc = d;
   const side = versusSide(d), oppHb = side === "from" ? d.hbTo : d.hbFrom;
-  if (oppHb !== versusSeen.value) versusSeen = { value: oppHb, at: Date.now() };
+  if (oppHb !== versusSeen.value) versusSeen = { value: oppHb, at: Date.now() };   // l'adversaire vient de donner signe de vie
   if (d.status === "finished") { versusApplyResult(d); return; }
   if (d.status === "declined" || d.status === "expired" || d.status === "cancelled") { versusClear(versusStatusMessage(d)); return; }
   if (d.status === "accepted" && side === "from" && !versusSimulating) versusStartSimulation(d);
@@ -4269,8 +4304,8 @@ async function versusStartSimulation(d) {
     if (!snap.exists || snap.data().status !== "accepted") return;
     const sim = simulateVersus(snap.data());
     await versusRef(d.id).update({
-      status: "running", startAt: Date.now() + VERSUS_CFG.START_DELAY_MS, schedule: sim.schedule, events: sim.events,
-      duration: sim.duration, result: sim.result, statsFrom: sim.statsFrom, statsTo: sim.statsTo, hbFrom: Date.now()
+      status: "running", startAt: versusNow() + VERSUS_CFG.START_DELAY_MS, schedule: sim.schedule, events: sim.events,
+      duration: sim.duration, result: sim.result, statsFrom: sim.statsFrom, statsTo: sim.statsTo, hbFrom: versusNow()
     });
   } catch (e) { console.error("Simulation Versus :", e); versusSimulating = false; }
 }
@@ -4280,9 +4315,9 @@ function versusTick() {
   versusTickIncoming();
   const d = versusDoc;
   if (!d) return;
-  const now = Date.now(), side = versusSide(d), mine = side === "from" ? "hbFrom" : "hbTo";
-  if ((d.status === "pending" || d.status === "accepted" || d.status === "running") && now - versusLastHb >= VERSUS_CFG.HB_MS) {
-    versusLastHb = now;
+  const now = versusNow(), local = Date.now(), side = versusSide(d), mine = side === "from" ? "hbFrom" : "hbTo";
+  if ((d.status === "pending" || d.status === "accepted" || d.status === "running") && local - versusLastHb >= VERSUS_CFG.HB_MS) {
+    versusLastHb = local;
     versusRef(d.id).update({ [mine]: now }).catch(() => {});
   }
   if (d.status === "pending") {
@@ -4292,33 +4327,36 @@ function versusTick() {
     }
   } else if (d.status === "accepted") {
     // l'hôte lance la simulation dès qu'il voit l'acceptation ; s'il a quitté, le match est annulé
-    if (side === "to" && now - versusSeen.at > VERSUS_CFG.STALE_MS) versusRef(d.id).update({ status: "cancelled", reason: "host_left" }).catch(() => {});
+    if (side === "to" && local - versusSeen.at > VERSUS_CFG.STALE_MS) versusRef(d.id).update({ status: "cancelled", reason: "host_left" }).catch(() => {});
   } else if (d.status === "running") {
-    versusTickRunning(d, now, side);
+    versusTickRunning(d, now, local, side);
   }
 }
 
-function versusTickRunning(d, now, side) {
+function versusTickRunning(d, now, local, side) {
   const elapsed = now - d.startAt;
   let n = 0;
   while (n < d.schedule.length && d.schedule[n] <= elapsed) n++;
   if (n !== versusShown) { versusShown = n; renderVersusLive(); }
   else if (elapsed < 0) renderVersusLive();   // compte à rebours avant le coup d'envoi
+  updateVersusSync();
 
   const end = d.startAt + d.duration;
   const doneMine = side === "from" ? d.doneFrom : d.doneTo;
+  const oppSilent = local - versusSeen.at > VERSUS_CFG.STALE_MS;   // aucun nouveau battement de l'adversaire depuis STALE_MS
   if (d.doneFrom && d.doneTo) { versusFinishNormally(d); return; }
   if (now < end) {
     // pendant le match : sans nouvelles de l'adversaire, il a quitté -> défaite pour lui
-    if (now - versusSeen.at > VERSUS_CFG.STALE_MS) versusForfeit(d, side === "from" ? "to" : "from");
+    if (oppSilent) versusForfeit(d, side === "from" ? "to" : "from", `plus aucun signe de vie de l'adversaire depuis ${Math.round(VERSUS_CFG.STALE_MS / 1000)} s`);
     return;
   }
   if (!doneMine && !versusMarkingDone && now >= end + 400) {
     versusMarkingDone = true;
     versusRef(d.id).update({ [side === "from" ? "doneFrom" : "doneTo"]: true }).catch(() => { versusMarkingDone = false; });
   }
-  // fin de lecture : on attend que l'autre écran ait lui aussi terminé, sinon il a quitté
-  if (now >= end + VERSUS_CFG.STALE_MS) versusForfeit(d, versusChooseLoser(d));
+  // fin du match : on attend que l'autre écran ait lui aussi terminé. Un adversaire encore en ligne n'est jamais pénalisé.
+  if (oppSilent) versusForfeit(d, versusChooseLoser(d), "adversaire déconnecté avant la fin du match");
+  else if (now >= end + VERSUS_CFG.HARD_CAP_MS) versusFinishNormally(d);
 }
 
 function versusChooseLoser(d) {
@@ -4332,11 +4370,11 @@ async function versusFinishNormally(d) {
   versusForfeiting = true;
   try {
     const snap = await versusRef(d.id).get();
-    if (snap.exists && snap.data().status === "running") await versusRef(d.id).update({ status: "finished", finishedAt: Date.now() });
+    if (snap.exists && snap.data().status === "running") await versusRef(d.id).update({ status: "finished", finishedAt: versusNow() });
   } catch (e) { versusForfeiting = false; }
 }
 
-async function versusForfeit(d, loserSide) {
+async function versusForfeit(d, loserSide, reason) {
   if (versusForfeiting) return;
   versusForfeiting = true;
   try {
@@ -4345,7 +4383,7 @@ async function versusForfeit(d, loserSide) {
     if (!cur || cur.status !== "running") return;
     const F = VERSUS_CFG.FORFEIT_SCORE;
     await versusRef(d.id).update({
-      status: "finished", finishedAt: Date.now(), forfeitBy: loserSide === "from" ? cur.fromUid : cur.toUid,
+      status: "finished", finishedAt: versusNow(), forfeitBy: loserSide === "from" ? cur.fromUid : cur.toUid, forfeitReason: reason || "",
       result: { fromScore: loserSide === "from" ? 0 : F, toScore: loserSide === "to" ? 0 : F, winner: loserSide === "from" ? "to" : "from" }
     });
   } catch (e) { versusForfeiting = false; }
@@ -4387,7 +4425,7 @@ function versusApplyResult(d) {
 
   versusHistory.unshift({ result, myScore, oppScore, opponent, forfeit, reward, at: Date.now() });
   if (versusHistory.length > 10) versusHistory.length = 10;
-  versusLastResult = { result, myScore, oppScore, opponent, forfeit, reward, rewardNote, forfeitByMe: forfeit && d.forfeitBy === versusMyUid() };
+  versusLastResult = { result, myScore, oppScore, opponent, forfeit, reward, rewardNote, forfeitByMe: forfeit && d.forfeitBy === versusMyUid(), forfeitReason: d.forfeitReason || "" };
   versusNotice = "";
 
   versusStopWatch();
@@ -4402,6 +4440,7 @@ function versusApplyResult(d) {
 async function versusInit() {
   versusListenIncoming();
   if (!versusTimer) versusTimer = setInterval(versusTick, 250);
+  await versusMeasureClock();
   if (!versusActive) return;
   try {
     const snap = await versusRef(versusActive).get();
@@ -4431,7 +4470,7 @@ function versusListenIncoming() {
     versusRulesError = "";
     const list = [];
     snap.forEach(doc => list.push(doc.data()));
-    versusIncoming = list.filter(d => Date.now() < d.expiresAt);
+    versusIncoming = list.filter(d => versusNow() < d.expiresAt);
     versusShowIncoming();
   }, err => {
     versusRulesError = (err && err.code === "permission-denied") ? "denied" : ((err && err.message) || "erreur");
@@ -4524,7 +4563,7 @@ function updateEquipeLockNote() {
 // ---- Défi reçu (fenêtre visible depuis n'importe quel onglet) ----
 function versusShowIncoming() {
   let box = document.getElementById("versus-challenge-modal");
-  const list = versusIncoming.filter(d => Date.now() < d.expiresAt);
+  const list = versusIncoming.filter(d => versusNow() < d.expiresAt);
   if (!list.length) { if (box) box.remove(); return; }
   if (versusLocked() || matchInProgress) {   // déjà occupé : on prévient l'adversaire
     list.forEach(d => versusRef(d.id).update({ status: "declined", reason: "busy" }).catch(() => {}));
@@ -4558,7 +4597,7 @@ function versusShowIncoming() {
 
 function versusTickIncoming() {
   if (!versusIncoming.length) return;
-  const now = Date.now(), before = versusIncoming.length;
+  const now = versusNow(), before = versusIncoming.length;
   versusIncoming = versusIncoming.filter(d => now < d.expiresAt);
   if (versusIncoming.length !== before) { versusShowIncoming(); return; }
   const t = document.getElementById("versus-challenge-timer");
@@ -4597,6 +4636,7 @@ function versusResultHtml() {
   const cls = { win: "match-result-win", draw: "match-result-draw", loss: "match-result-lose" }[r.result];
   let line = "";
   if (r.forfeit) line = r.forfeitByMe ? "Tu as quitté la partie : défaite par forfait." : `${escapeHtml(r.opponent)} a quitté la partie : victoire par forfait.`;
+  if (r.forfeit && r.forfeitReason) line += `<br><span class="versus-sub">Raison : ${escapeHtml(r.forfeitReason)}</span>`;
   if (r.reward) line += `${line ? "<br>" : ""}+${r.reward} <span class="rubiz-symbol"></span> RUGBIZ gagnés !`;
   else if (r.rewardNote) line += `${line ? "<br>" : ""}${escapeHtml(r.rewardNote)}`;
   return `<div class="match-result"><div class="match-result-title ${cls}">${title}</div>
@@ -4678,13 +4718,23 @@ function versusActiveHtml(d) {
       <div class="match-team-card match-team-cpu"><div class="match-team-label">Adversaire</div><div class="match-team-name">${escapeHtml(opp)}</div><div class="match-team-rating">Collectif : ${rating(theirs)}</div></div>
     </div>
     <div id="versus-countdown" class="versus-state versus-countdown"></div>
+    <div id="versus-sync" class="versus-sub versus-sync"></div>
     <div id="versus-log" class="match-log"></div>
     <div class="match-lineups">${versusLineupHtml(mine, me, "me")}${versusLineupHtml(theirs, opp, "opp")}</div>`;
 }
 
+// Ligne technique sous le compte à rebours : permet de vérifier que les deux écrans sont bien synchronisés
+function updateVersusSync() {
+  const el = document.getElementById("versus-sync");
+  if (!el || !versusDoc) return;
+  const silent = Math.round((Date.now() - versusSeen.at) / 1000);
+  const off = versusClockInfo ? `${(versusServerOffset / 1000).toFixed(1)} s` : "non mesuré";
+  el.textContent = `Synchronisation : écart d'horloge corrigé (${off}) · dernier signe de vie de l'adversaire il y a ${silent} s`;
+}
+
 function renderVersusWaitTimer(d) {
   const el = document.getElementById("versus-wait");
-  if (el) el.textContent = `(${Math.max(0, Math.ceil((d.expiresAt - Date.now()) / 1000))} s)`;
+  if (el) el.textContent = `(${Math.max(0, Math.ceil((d.expiresAt - versusNow()) / 1000))} s)`;
 }
 
 // Met à jour le score et le commentaire du match en cours (sans tout redessiner)
@@ -4694,7 +4744,7 @@ function renderVersusLive() {
   if (!d || d.status !== "running" || !log) return;
   const side = versusSide(d), mineTeam = side === "from" ? "user" : "cpu", oppTeam = side === "from" ? "cpu" : "user";
   const me = versusMyName(), opp = side === "from" ? d.to.name : d.from.name;
-  const cd = document.getElementById("versus-countdown"), left = d.startAt - Date.now();
+  const cd = document.getElementById("versus-countdown"), left = d.startAt - versusNow();
   if (cd) cd.textContent = left > 0 ? `Coup d'envoi dans ${Math.ceil(left / 1000)} s…` : "";
   let myPts = 0, oppPts = 0, field = null;
   const lines = [];

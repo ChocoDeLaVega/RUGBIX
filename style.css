@@ -4066,3 +4066,5 @@ textarea.contact-input {
 .photo-diag-line { margin-bottom: 0.4rem; padding: 0.5rem 0.75rem; font-size: 0.78rem; line-height: 1.5; color: rgba(255,255,255,0.8); background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.1); border-radius: 8px; }
 .photo-diag-line.ok { border-color: rgba(5,223,114,0.35); }
 .photo-diag-line.ko { color: #ffcf8a; background: rgba(255,170,0,0.08); border-color: rgba(255,170,0,0.4); }
+
+.versus-sync { margin: -0.4rem 0 0.8rem; text-align: center; }
