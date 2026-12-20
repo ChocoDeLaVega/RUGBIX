@@ -317,6 +317,7 @@ async function loadProgressFromFirebase() {
       migrateStatsKeys(versusPlayerStats);
       versusRewardState = data.versusReward || { day: "", n: 0 };
       versusActive = data.versusActive || null;
+      versusDoneIds = Array.isArray(data.versusDone) ? data.versusDone : [];
     } else {
       collection = {};
       coins = 900;
@@ -366,7 +367,7 @@ function saveData() {
         matchHistory,
         matchStats,
         playerStats: serializePlayerStats(),
-        versusRecord, versusHistory, versusPlayerStats: serializeStatsObj(versusPlayerStats), versusActive: versusActive || null, versusReward: versusRewardState,
+        versusRecord, versusHistory, versusPlayerStats: serializeStatsObj(versusPlayerStats), versusActive: versusActive || null, versusReward: versusRewardState, versusDone: versusDoneIds.slice(-20),
         lastSaved: firebase.firestore.FieldValue.serverTimestamp()
       }, { merge: true });
     } catch(e) {
@@ -398,7 +399,7 @@ async function saveToFirebase() {
       matchHistory,
       matchStats,
       playerStats: serializePlayerStats(),
-      versusRecord, versusHistory, versusPlayerStats: serializeStatsObj(versusPlayerStats), versusActive: versusActive || null, versusReward: versusRewardState,
+      versusRecord, versusHistory, versusPlayerStats: serializeStatsObj(versusPlayerStats), versusActive: versusActive || null, versusReward: versusRewardState, versusDone: versusDoneIds.slice(-20),
       lastSaved: firebase.firestore.FieldValue.serverTimestamp()
     }, { merge: true });
   } catch(e) {
@@ -4180,7 +4181,8 @@ function generateMatchEvents(userName, cpuName, userAdvantage, userTitulaires, u
 // =========================================================
 const VERSUS_CFG = Object.assign({
   HB_MS: 4000,             // battement de cœur envoyé pendant un défi ou un match
-  STALE_MS: 15000,         // sans nouveau battement de l'adversaire pendant ce délai : il a quitté la partie
+  STALE_MS: 30000,         // sans nouveau battement de l'adversaire pendant ce délai (et après vérification auprès du serveur) : il a quitté la partie
+  POLL_MS: 9000,           // sans message du serveur pendant ce délai, on interroge directement le serveur toutes les POLL_MS/2
   HARD_CAP_MS: 60000,      // fin du match + ce délai : si l'adversaire est toujours en ligne, le résultat normal est validé
   EXPIRE_MS: 60000,        // durée de validité d'un défi
   START_DELAY_MS: 4000,    // délai avant le coup d'envoi (les deux écrans démarrent ensemble)
@@ -4218,6 +4220,17 @@ let versusNotice = "";                    // message affiché (refus, expiration
 let versusLastResult = null;              // dernier résultat, affiché jusqu'au prochain défi
 let versusServerOffset = 0;               // heure du serveur - heure de cet appareil (ms)
 let versusClockInfo = null;               // dernière mesure : { offset, rtt }
+const VERSUS_BUILD = "2026-12-20-c";      // identifiant de version, repris dans le rapport technique
+let versusLog = [];                       // journal technique (visible dans « Détails techniques »)
+let versusLastSnapAt = 0, versusLastPoll = 0, versusPolling = false;   // dernier signe reçu du serveur pour ce match
+let versusDoneIds = [];                   // matchs déjà comptés : un match n'est jamais compté deux fois
+let versusWakeLock = null;                // empêche l'écran de s'éteindre pendant un match (téléphone)
+let versusTechOpen = false;
+let versusEventsBound = false;
+function versusLogEvent(code) {
+  versusLog.push([new Date().toLocaleTimeString("fr-FR"), code]);
+  if (versusLog.length > 80) versusLog.shift();
+}
 const versusApplied = new Set();
 let matchSub = "pve";                     // sous-onglet de « Match » : "pve" (contre l'IA) ou "versus"
 
@@ -4249,7 +4262,8 @@ async function versusMeasureClock() {
     }
   };
   try { await Promise.race([measure(), new Promise((_, rej) => setTimeout(() => rej(new Error("délai dépassé")), 4000))]); } catch (e) { /* on garde la meilleure mesure obtenue, sinon l'ancienne */ }
-  if (best) { versusServerOffset = best.offset; versusClockInfo = best; }
+  if (best) { versusServerOffset = best.offset; versusClockInfo = best; versusLogEvent(`horloge : écart ${(best.offset / 1000).toFixed(1)} s (aller-retour ${best.rtt} ms)`); }
+  else versusLogEvent("horloge : mesure impossible");
 }
 
 // ---- Compositions ----
@@ -4338,6 +4352,7 @@ async function versusSendChallenge(uid, name) {
   try { await versusRef(id).set(d); }
   catch (e) { versusNotice = versusErrorText(e, "d'envoyer le défi"); renderVersusIfVisible(); return; }
   versusActive = id;
+  versusLogEvent("défi envoyé");
   saveToFirebase();
   versusWatch(id);
   updateEquipeLockNote();
@@ -4362,6 +4377,7 @@ async function versusAccept(d) {
     await versusRef(d.id).update({ status: "accepted", acceptedAt: versusNow(), rosterTo: buildVersusRoster(), hbTo: versusNow() });
   } catch (e) { versusNotice = versusErrorText(e, "d'accepter le défi"); renderVersusIfVisible(); return; }
   versusActive = d.id; versusNotice = ""; versusLastResult = null;
+  versusLogEvent("défi accepté");
   saveToFirebase();
   versusWatch(d.id);
   versusIncoming = []; versusShowIncoming();
@@ -4380,11 +4396,68 @@ function versusWatch(id) {
   versusStopWatch();
   versusSeen = { value: null, at: Date.now() };
   versusShown = 0; versusLastHb = 0; versusSimulating = false; versusForfeiting = false; versusMarkingDone = false;
-  versusUnsub = versusRef(id).onSnapshot(snap => {
-    if (!snap.exists) { versusClear("Le défi n'existe plus."); return; }
-    versusOnDoc(snap.data());
-  }, () => {});
+  versusLastSnapAt = Date.now();
+  versusLogEvent("écoute du match " + id);
+  versusSubscribe(id, 0);
   if (!versusTimer) versusTimer = setInterval(versusTick, 250);
+}
+
+function versusSubscribe(id, tries) {
+  versusUnsub = versusRef(id).onSnapshot(snap => {
+    const meta = snap.metadata || {};
+    if (!snap.exists) {
+      // Un document « absent » venant du cache local veut seulement dire que le serveur n'a pas encore répondu
+      // (connexion lente ou coupée). On attend : ce n'est PAS une suppression.
+      versusLogEvent("message : document absent" + (meta.fromCache ? " (cache local, serveur pas encore joint)" : " (serveur)"));
+      if (meta.fromCache) return;
+      versusRef(id).get({ source: "server" }).then(s2 => { if (!s2.exists && versusActive === id) versusClear("Le défi n'existe plus."); }).catch(() => {});
+      return;
+    }
+    if (!meta.hasPendingWrites) versusLastSnapAt = Date.now();
+    versusOnDoc(snap.data());
+  }, err => {
+    versusLogEvent("écoute interrompue : " + ((err && err.code) || "?"));
+    versusStopWatch();
+    if (tries < 20) setTimeout(() => { if (versusActive === id && !versusUnsub) versusSubscribe(id, tries + 1); }, 2000);   // on se réabonne
+  });
+}
+
+// Interrogation directe du serveur : prend le relais si l'écoute en temps réel est en retard ou interrompue
+async function versusPoll(id) {
+  if (versusPolling) return;
+  versusPolling = true;
+  try {
+    const snap = await versusRef(id).get({ source: "server" });
+    versusLastPoll = Date.now();
+    if (snap.exists && versusActive === id) { versusLogEvent("relevé direct du serveur"); versusLastSnapAt = Date.now(); versusOnDoc(snap.data()); }
+  } catch (e) { versusLastPoll = Date.now(); versusLogEvent("relevé direct impossible : " + ((e && e.code) || "?")); }
+  finally { versusPolling = false; }
+}
+
+// Garde l'écran allumé pendant un match (sur téléphone, un écran qui s'éteint coupe la connexion)
+async function versusKeepAwake(on) {
+  try {
+    if (on && navigator.wakeLock && !versusWakeLock) {
+      versusWakeLock = await navigator.wakeLock.request("screen");
+      versusWakeLock.addEventListener("release", () => { versusWakeLock = null; });
+      versusLogEvent("écran maintenu allumé");
+    } else if (!on && versusWakeLock) { await versusWakeLock.release(); versusWakeLock = null; }
+  } catch (e) { versusLogEvent("écran : maintien impossible"); }
+}
+
+function versusBindEvents() {
+  if (versusEventsBound) return;
+  versusEventsBound = true;
+  document.addEventListener("visibilitychange", () => {
+    versusLogEvent("page " + (document.visibilityState === "visible" ? "visible" : "masquée"));
+    if (document.visibilityState === "visible" && versusDoc) {
+      versusLastHb = 0;                                  // signe de vie immédiat
+      versusPoll(versusDoc.id);                          // état à jour
+      if (versusDoc.status === "running") versusKeepAwake(true);
+    }
+  });
+  window.addEventListener("online", () => { versusLogEvent("réseau rétabli"); versusLastHb = 0; if (versusDoc) versusPoll(versusDoc.id); });
+  window.addEventListener("offline", () => versusLogEvent("réseau perdu"));
 }
 
 function versusStopWatch() {
@@ -4394,6 +4467,8 @@ function versusStopWatch() {
 function versusClear(msg) {
   versusStopWatch();
   versusDoc = null; versusShown = 0;
+  versusKeepAwake(false);
+  versusLogEvent("match fermé : " + (msg || "—"));
   if (msg !== undefined) versusNotice = msg;
   if (versusActive) { versusActive = null; saveToFirebase(); }
   updateEquipeLockNote();
@@ -4405,10 +4480,14 @@ function versusOnDoc(d) {
   versusDoc = d;
   const side = versusSide(d), oppHb = side === "from" ? d.hbTo : d.hbFrom;
   if (oppHb !== versusSeen.value) versusSeen = { value: oppHb, at: Date.now() };   // l'adversaire vient de donner signe de vie
+  if (!prev || prev.status !== d.status) versusLogEvent("statut : " + d.status);
   if (d.status === "finished") { versusApplyResult(d); return; }
   if (d.status === "declined" || d.status === "expired" || d.status === "cancelled") { versusClear(versusStatusMessage(d)); return; }
   if (d.status === "accepted" && side === "from" && !versusSimulating) versusStartSimulation(d);
-  if (d.status === "running" && (!prev || prev.status !== "running") && !versusTabVisible()) versusOpenTab();   // le match démarre : on y amène le joueur
+  if (d.status === "running" && (!prev || prev.status !== "running")) {
+    versusKeepAwake(true);
+    if (!versusTabVisible()) versusOpenTab();   // le match démarre : on y amène le joueur
+  }
   if (!prev || prev.status !== d.status) renderVersusIfVisible();
   else if (d.status === "running") renderVersusLive();
 }
@@ -4434,8 +4513,9 @@ function versusTick() {
   const now = versusNow(), local = Date.now(), side = versusSide(d), mine = side === "from" ? "hbFrom" : "hbTo";
   if ((d.status === "pending" || d.status === "accepted" || d.status === "running") && local - versusLastHb >= VERSUS_CFG.HB_MS) {
     versusLastHb = local;
-    versusRef(d.id).update({ [mine]: now }).catch(() => {});
+    versusRef(d.id).update({ [mine]: now }).catch(e => versusLogEvent("battement non envoyé : " + ((e && e.code) || "?")));
   }
+  if ((d.status === "accepted" || d.status === "running") && !versusPolling && local - versusLastSnapAt > VERSUS_CFG.POLL_MS && local - versusLastPoll > VERSUS_CFG.POLL_MS / 2) versusPoll(d.id);
   if (d.status === "pending") {
     if (side === "from") {
       if (now > d.expiresAt) versusRef(d.id).update({ status: "expired" }).catch(() => {});
@@ -4443,7 +4523,7 @@ function versusTick() {
     }
   } else if (d.status === "accepted") {
     // l'hôte lance la simulation dès qu'il voit l'acceptation ; s'il a quitté, le match est annulé
-    if (side === "to" && local - versusSeen.at > VERSUS_CFG.STALE_MS) versusRef(d.id).update({ status: "cancelled", reason: "host_left" }).catch(() => {});
+    if (side === "to" && local - versusSeen.at > VERSUS_CFG.STALE_MS) versusCancelIfHostGone(d);
   } else if (d.status === "running") {
     versusTickRunning(d, now, local, side);
   }
@@ -4490,25 +4570,56 @@ async function versusFinishNormally(d) {
   } catch (e) { versusForfeiting = false; }
 }
 
+// Annule un match non démarré si l'hôte a disparu (après vérification auprès du serveur)
+async function versusCancelIfHostGone(d) {
+  if (versusForfeiting) return;
+  versusForfeiting = true;
+  let final = false;
+  try {
+    const snap = await versusRef(d.id).get({ source: "server" });
+    const cur = snap.exists ? snap.data() : null;
+    if (!cur || cur.status !== "accepted") return;
+    if (cur.hbFrom !== versusSeen.value) { versusSeen = { value: cur.hbFrom, at: Date.now() }; versusLogEvent("annulation évitée : l'hôte est en ligne"); return; }
+    await versusRef(d.id).update({ status: "cancelled", reason: "host_left" });
+    final = true;
+  } catch (e) { versusLogEvent("annulation impossible : " + ((e && e.code) || "?")); }
+  finally { if (!final) versusForfeiting = false; }
+}
+
+// Défaite par forfait : seulement si le serveur confirme que l'adversaire est réellement silencieux
 async function versusForfeit(d, loserSide, reason) {
   if (versusForfeiting) return;
   versusForfeiting = true;
+  let final = false;
   try {
-    const snap = await versusRef(d.id).get();
+    const snap = await versusRef(d.id).get({ source: "server" });
     const cur = snap.exists ? snap.data() : null;
-    if (!cur || cur.status !== "running") return;
+    if (!cur || cur.status !== "running") { final = !!cur; return; }
+    const oppHb = versusSide(cur) === "from" ? cur.hbTo : cur.hbFrom;
+    if (oppHb !== versusSeen.value) { versusSeen = { value: oppHb, at: Date.now() }; versusLogEvent("forfait évité : l'adversaire est en ligne (vérifié auprès du serveur)"); return; }
     const F = VERSUS_CFG.FORFEIT_SCORE;
+    versusLogEvent("forfait : " + (reason || ""));
     await versusRef(d.id).update({
       status: "finished", finishedAt: versusNow(), forfeitBy: loserSide === "from" ? cur.fromUid : cur.toUid, forfeitReason: reason || "",
       result: { fromScore: loserSide === "from" ? 0 : F, toScore: loserSide === "to" ? 0 : F, winner: loserSide === "from" ? "to" : "from" }
     });
-  } catch (e) { versusForfeiting = false; }
+    final = true;
+  } catch (e) { versusLogEvent("forfait impossible : " + ((e && e.code) || "?")); }
+  finally { if (!final) versusForfeiting = false; }
 }
 
 // ---- Résultat : appliqué une seule fois à ce compte ----
 function versusApplyResult(d) {
   if (versusApplied.has(d.id)) return;
   versusApplied.add(d.id);
+  if (versusDoneIds.includes(d.id)) {   // déjà compté lors d'une session précédente : on nettoie seulement
+    versusLogEvent("match déjà compté : ignoré");
+    versusStopWatch(); versusKeepAwake(false);
+    versusDoc = null; versusShown = 0;
+    if (versusActive) { versusActive = null; saveToFirebase(); }
+    updateEquipeLockNote(); renderVersusIfVisible();
+    return;
+  }
   const side = versusSide(d), forfeit = !!d.forfeitBy, r = d.result;
   const myScore = side === "from" ? r.fromScore : r.toScore, oppScore = side === "from" ? r.toScore : r.fromScore;
   const result = r.winner === "draw" ? "draw" : (r.winner === side ? "win" : "loss");
@@ -4544,7 +4655,10 @@ function versusApplyResult(d) {
   versusLastResult = { result, myScore, oppScore, opponent, forfeit, reward, rewardNote, forfeitByMe: forfeit && d.forfeitBy === versusMyUid(), forfeitReason: d.forfeitReason || "" };
   versusNotice = "";
 
-  versusStopWatch();
+  versusDoneIds.push(d.id);
+  if (versusDoneIds.length > 20) versusDoneIds.shift();
+  versusLogEvent(`résultat : ${result} ${myScore}-${oppScore}${forfeit ? " (forfait" + (d.forfeitReason ? " : " + d.forfeitReason : "") + ")" : ""}`);
+  versusStopWatch(); versusKeepAwake(false);
   versusDoc = null; versusShown = 0; versusActive = null;
   saveToFirebase();
   updateCoinsDisplay();
@@ -4556,10 +4670,12 @@ function versusApplyResult(d) {
 async function versusInit() {
   versusListenIncoming();
   if (!versusTimer) versusTimer = setInterval(versusTick, 250);
+  versusBindEvents();
   await versusMeasureClock();
   if (!versusActive) return;
   try {
-    const snap = await versusRef(versusActive).get();
+    let snap;
+    try { snap = await versusRef(versusActive).get({ source: "server" }); } catch (e) { snap = await versusRef(versusActive).get(); }
     if (!snap.exists) { versusClear(""); return; }
     const d = snap.data();
     if (d.status === "finished") { versusDoc = d; versusApplyResult(d); return; }
@@ -4839,6 +4955,21 @@ function versusActiveHtml(d) {
     <div class="match-lineups">${versusLineupHtml(mine, me, "me")}${versusLineupHtml(theirs, opp, "opp")}</div>`;
 }
 
+// Rapport technique : à envoyer si un problème survient (il dit ce que le jeu a vu, et quand)
+function versusReportText() {
+  const d = versusDoc, L = [];
+  L.push(`Rapport Match Versus — version ${VERSUS_BUILD}`);
+  L.push(`Joueur : ${versusMyName()} (${(versusMyUid() || "").slice(0, 6)}) · ${navigator.userAgent.slice(0, 100)}`);
+  L.push(`Horloge : ${versusClockInfo ? `écart ${(versusServerOffset / 1000).toFixed(1)} s (aller-retour ${versusClockInfo.rtt} ms)` : "NON MESURÉE"} · battement ${VERSUS_CFG.HB_MS / 1000} s · silence toléré ${VERSUS_CFG.STALE_MS / 1000} s`);
+  if (d) {
+    L.push(`Match ${d.id} · statut ${d.status} · côté ${versusSide(d)} · coup d'envoi ${d.startAt ? Math.round((d.startAt - versusNow()) / 1000) + " s" : "—"} · durée ${d.duration ? Math.round(d.duration / 1000) + " s" : "—"}`);
+    L.push(`Dernier signe de vie de l'adversaire : il y a ${Math.round((Date.now() - versusSeen.at) / 1000)} s · dernier message du serveur : il y a ${Math.round((Date.now() - versusLastSnapAt) / 1000)} s`);
+  } else L.push(`Aucun match en cours (match actif enregistré : ${versusActive || "aucun"})`);
+  L.push("Journal :");
+  versusLog.slice(-60).forEach(([t, c]) => L.push(`  ${t}  ${c}`));
+  return L.join("\n");
+}
+
 // Ligne technique sous le compte à rebours : permet de vérifier que les deux écrans sont bien synchronisés
 function updateVersusSync() {
   const el = document.getElementById("versus-sync");
@@ -4846,6 +4977,8 @@ function updateVersusSync() {
   const silent = Math.round((Date.now() - versusSeen.at) / 1000);
   const off = versusClockInfo ? `${(versusServerOffset / 1000).toFixed(1)} s` : "non mesuré";
   el.textContent = `Synchronisation : écart d'horloge corrigé (${off}) · dernier signe de vie de l'adversaire il y a ${silent} s`;
+  const pre = document.getElementById("versus-tech-log");
+  if (pre && versusTechOpen) pre.textContent = versusReportText();
 }
 
 function renderVersusWaitTimer(d) {
@@ -4891,7 +5024,22 @@ function renderVersus() {
       <div class="match-main-col">${active ? versusActiveHtml(d) : versusLobbyHtml(versusRosterReady())}</div>
       <div class="match-history-panel">${versusRecordHtml()}</div>
     </div>
-    <div id="versus-stats" class="equipe-stats"></div>`;
+    <div id="versus-stats" class="equipe-stats"></div>
+    <details class="versus-tech" ${versusTechOpen ? "open" : ""}>
+      <summary>🔧 Détails techniques (à envoyer si un problème survient)</summary>
+      <pre id="versus-tech-log" class="versus-tech-log"></pre>
+      <button id="versus-copy-btn" class="admin-btn admin-btn-secondary">📋 Copier le rapport</button>
+    </details>`;
+  const tech = c.querySelector(".versus-tech");
+  if (tech) tech.addEventListener("toggle", () => { versusTechOpen = tech.open; const pre = document.getElementById("versus-tech-log"); if (pre && tech.open) pre.textContent = versusReportText(); });
+  const pre0 = document.getElementById("versus-tech-log");
+  if (pre0 && versusTechOpen) pre0.textContent = versusReportText();
+  const copyBtn = document.getElementById("versus-copy-btn");
+  if (copyBtn) copyBtn.onclick = async () => {
+    const txt = versusReportText();
+    try { await navigator.clipboard.writeText(txt); copyBtn.textContent = "✅ Rapport copié"; }
+    catch (e) { const pre = document.getElementById("versus-tech-log"); if (pre) { pre.textContent = txt; versusTechOpen = true; tech.open = true; } copyBtn.textContent = "Sélectionne le texte ci-dessus et copie-le"; }
+  };
   const close = document.getElementById("versus-notice-close");
   if (close) close.onclick = () => { versusNotice = ""; renderVersus(); };
   const rc = document.getElementById("versus-result-close");
