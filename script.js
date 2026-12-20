@@ -253,6 +253,7 @@ function setupProgressSync() {
         renderVersusIfVisible();
       }
       if (data.banc && BANC_CONFIGS[data.banc]) currentBanc = data.banc;
+      captainKey = data.captain ? resolveKey(data.captain) : null;
 
       if (data.equipe) {
         equipe = {};
@@ -292,6 +293,7 @@ async function loadProgressFromFirebase() {
       if (data.dailyLast) dailyLastUsed = data.dailyLast;
       clubPackLast = data.clubPackLast || null;
       if (data.banc && BANC_CONFIGS[data.banc]) currentBanc = data.banc;
+      captainKey = data.captain ? resolveKey(data.captain) : null;
       // Restaurer l'équipe : on stocke { slotId: "name|team" } et on retrouve le joueur
       if (data.equipe) {
         equipe = {};
@@ -322,6 +324,7 @@ async function loadProgressFromFirebase() {
       currentBanc = "5-3";
       matchHistory = [];
       matchStats = { played: 0, wins: 0, draws: 0, losses: 0 };
+      captainKey = null;
       playerStats = {}; playerStatsVersion++;
       versusRecord = { played: 0, wins: 0, draws: 0, losses: 0 }; versusHistory = []; versusPlayerStats = {}; versusStatsVersion++; versusRewardState = { day: "", n: 0 }; versusActive = null;
       await saveToFirebase();
@@ -333,6 +336,7 @@ async function loadProgressFromFirebase() {
     equipe = {};
     matchHistory = [];
     matchStats = { played: 0, wins: 0, draws: 0, losses: 0 };
+    captainKey = null;
     playerStats = {}; playerStatsVersion++;
     versusRecord = { played: 0, wins: 0, draws: 0, losses: 0 }; versusHistory = []; versusPlayerStats = {}; versusStatsVersion++; versusRewardState = { day: "", n: 0 }; versusActive = null;
   }
@@ -355,6 +359,7 @@ function saveData() {
         coins,
         equipe: equipeSerialized,
         banc: currentBanc,
+        captain: captainKey || null,
         xvUsed: xvUsedInMemory,
         dailyLast: dailyLastUsed || null,
         clubPackLast: clubPackLast || null,
@@ -386,6 +391,7 @@ async function saveToFirebase() {
       coins,
       equipe: equipeSerialized,
       banc: currentBanc,
+      captain: captainKey || null,
       xvUsed: xvUsedInMemory,
       dailyLast: dailyLastUsed || null,
         clubPackLast: clubPackLast || null,
@@ -1634,8 +1640,16 @@ function calculerNoteGenerale(player, stats) {
   return Math.round(noteCalculee);
 }
 
+// Bonus de note générale du capitaine, à chaque match (le joueur concerné est marqué `_captain` le temps du match)
+const CAPTAIN_BONUS = 3;
+
 function getPlayerNote(player) {
-  if (player._snap) return player.note;   // copie d'un joueur (Match Versus) : la note enregistrée fait foi
+  if (player._snap) return player.note;   // copie d'un joueur (Match Versus) : la note enregistrée (bonus compris) fait foi
+  return getPlayerBaseNote(player) + (player._captain ? CAPTAIN_BONUS : 0);
+}
+
+// Note du joueur sans bonus de capitaine
+function getPlayerBaseNote(player) {
   const key = `${player.name}|${player.team}`;
   // Priorité 1 : note générale forcée par l'admin (Firestore)
   if (noteOverrides[key] !== undefined) return noteOverrides[key];
@@ -2637,10 +2651,12 @@ const RARITY_RANK = { legendaire: 5, international: 4, epique: 3, rare: 2, commu
 
 // Stockage de la compo en cours
 let equipe = {}; // { slotId: player }
+let captainKey = null; // capitaine : clé "nom|club" d'un des 15 titulaires
 let lastClickedSlotId = null; // dernier poste cliqué, pour l'aperçu à droite
 let currentSlotId = null;
 
 function renderEquipe() {
+  renderCaptainSelect();
   updateEquipeLockNote();
   renderPlayerStatsTable();
   const container = document.getElementById("pitch-container");
@@ -2671,7 +2687,7 @@ function renderEquipe() {
     row.className = "pitch-row";
     rowIds.forEach(slotId => {
       const slot = EQUIPE_SLOTS.find(s => s.id === slotId);
-      const player = equipe[slotId] || null;
+      const player = withCaptain(equipe[slotId] || null);
       row.appendChild(buildPitchSlot(slot, player));
     });
     pitch.appendChild(row);
@@ -2768,6 +2784,48 @@ function renderEquipe() {
   setupPlayerSelectModal();
 }
 
+// Le capitaine doit faire partie des 15 titulaires : sinon il perd le brassard (et le bonus)
+function currentCaptainKey() {
+  if (!captainKey) return null;
+  const inXV = EQUIPE_SLOTS.some(s => !s.remplacant && equipe[s.id] && getCardKey(equipe[s.id]) === captainKey);
+  return inXV ? captainKey : null;
+}
+
+// Copie du joueur marquée « capitaine » s'il l'est (à utiliser pour les titulaires seulement)
+function withCaptain(p) {
+  const k = currentCaptainKey();
+  return p && k && getCardKey(p) === k ? { ...p, _captain: true } : p;
+}
+
+// Petit logo « brassard de capitaine »
+function captainBadgeHtml() {
+  return `<span class="captain-badge" title="Capitaine : +${CAPTAIN_BONUS} de note générale à chaque match"><svg viewBox="0 0 24 24" aria-hidden="true">
+    <rect x="2" y="6" width="20" height="12" rx="4" fill="#ffd700" stroke="#8a6500" stroke-width="1.4"/>
+    <rect x="2" y="9" width="20" height="1.6" fill="#8a6500" opacity=".55"/><rect x="2" y="13.4" width="20" height="1.6" fill="#8a6500" opacity=".55"/>
+    <text x="12" y="15.6" text-anchor="middle" font-family="Arial Black, Arial, sans-serif" font-weight="900" font-size="9.5" fill="#1a1a1a">C</text></svg></span>`;
+}
+
+// Liste déroulante « Capitaine » de Mon Équipe
+function renderCaptainSelect() {
+  const sel = document.getElementById("captain-select");
+  if (!sel) return;
+  const valid = currentCaptainKey();
+  if (captainKey && !valid) { captainKey = null; saveData(); }   // le capitaine n'est plus titulaire : il perd le brassard
+  const starters = EQUIPE_SLOTS.filter(s => !s.remplacant && equipe[s.id]);
+  sel.innerHTML = `<option value="">Aucun capitaine</option>` + starters.map(s =>
+    `<option value="${escapeHtml(getCardKey(equipe[s.id]))}">${s.num}. ${escapeHtml(equipe[s.id].name)}</option>`).join("");
+  sel.value = valid || "";
+  sel.disabled = versusLocked();
+  sel.onchange = () => {
+    if (versusLocked()) { sel.value = currentCaptainKey() || ""; return; }
+    captainKey = sel.value || null;
+    saveData();
+    renderEquipe();
+  };
+  const hint = document.getElementById("captain-hint");
+  if (hint) hint.textContent = valid ? `+${CAPTAIN_BONUS} de note générale à chaque match` : `Choisis un titulaire : +${CAPTAIN_BONUS} de note générale à chaque match`;
+}
+
 function buildPitchSlot(slot, player) {
   const el = document.createElement("div");
   el.className = "pitch-slot";
@@ -2804,7 +2862,12 @@ function updateEquipePreview(player) {
     lockedCount: entry.lockedCount || 0
   });
   cardEl.classList.add("zoomed-card"); // révèle les sous-stats via le CSS existant
+  if (player._captain) cardEl.insertAdjacentHTML("afterbegin", captainBadgeHtml());
   content.appendChild(cardEl);
+  if (player._captain) {
+    const base = getPlayerBaseNote(player);
+    content.insertAdjacentHTML("beforeend", `<div class="captain-preview-note">🎖️ Capitaine : +${CAPTAIN_BONUS} de note générale à chaque match (${base} → ${base + CAPTAIN_BONUS})</div>`);
+  }
 }
 
 function buildMiniCard(player, slot) {
@@ -2816,11 +2879,13 @@ function buildMiniCard(player, slot) {
   const clubLabel = clubKeys.slice(0, 2).map(k => CLUB_SHORT_NAMES[k] || (TEAMS[k] ? TEAMS[k].name : k)).join(" / ");
   const firstTeam = TEAMS[clubKeys[0]];
 
+  const cap = !!(player._captain || player.captain);   // capitaine (en direct, ou copie enregistrée d'un Match Versus)
   return `
-    <div class="mini-card mini-v2 ${player.rarity}">
+    <div class="mini-card mini-v2 ${player.rarity}${cap ? " mini-captain" : ""}">
+      ${cap ? captainBadgeHtml() : ""}
       <div class="mini-card-header">
         <span class="mini-num">${slot.num}</span>
-        <span class="mini-note" style="background:${noteColor}">${note}</span>
+        <span class="mini-note${cap ? " boosted" : ""}" style="background:${noteColor}"${cap ? ` title="Note ${note - CAPTAIN_BONUS} + ${CAPTAIN_BONUS} (capitaine)"` : ""}>${note}</span>
       </div>
       <div class="mini-card-body">
         <div class="mini-name">${player.name}</div>
@@ -3119,14 +3184,15 @@ function renderMatch() {
   renderMatchHistoryPanel();
 
   // Afficher les mini-cartes de chaque poste, titulaires + banc, pour les deux équipes
-  fillLineupGrid("match-user-titulaires", titulaires, s => equipe[s.id]);
+  fillLineupGrid("match-user-titulaires", titulaires, s => withCaptain(equipe[s.id]));
   fillLineupGrid("match-user-banc", bancSlots, s => equipe[s.id]);
   fillLineupGrid("match-cpu-titulaires", titulaires, s => cpuSquad.titulairesMap[s.id]);
   fillLineupGrid("match-cpu-banc", cpuSquad.bancSlots, s => cpuSquad.bancMap[s.id]);
 
   // Calculer et afficher la force de chaque équipe (titulaires uniquement, comme au coup d'envoi)
-  const userRating = computeTeamRating(filledTitulaires.map(s => equipe[s.id]));
-  document.getElementById("match-user-rating").textContent = `Collectif : ${userRating}`;
+  const userRating = computeTeamRating(filledTitulaires.map(s => withCaptain(equipe[s.id])));
+  const capPlayer = filledTitulaires.map(s => equipe[s.id]).find(p => getCardKey(p) === currentCaptainKey());
+  document.getElementById("match-user-rating").textContent = `Collectif : ${userRating}` + (capPlayer ? ` · 🎖️ ${capPlayer.name} (+${CAPTAIN_BONUS})` : "");
 
   const cpuRating = computeTeamRating(titulaires.map(s => cpuSquad.titulairesMap[s.id]).filter(Boolean));
   document.getElementById("match-cpu-rating").textContent = `Collectif : ${cpuRating}`;
@@ -3158,7 +3224,7 @@ function renderMatch() {
     if (matchInProgress) return;
     const cpuTitulaires = titulaires.map(s => cpuSquad.titulairesMap[s.id]).filter(Boolean);
     const cpuBanc = cpuSquad.bancSlots.map(s => cpuSquad.bancMap[s.id]).filter(Boolean);
-    const userTitulaires = filledTitulaires.map(s => equipe[s.id]);
+    const userTitulaires = filledTitulaires.map(s => withCaptain(equipe[s.id]));
     const userBancPlayers = bancSlots.map(s => equipe[s.id]).filter(Boolean);
     startMatchSimulation(userTitulaires, userBancPlayers, cpuTitulaires, cpuBanc, userRating, cpuRating, cpuLabel, conditionsTag);
   };
@@ -4139,9 +4205,11 @@ async function versusMeasureClock() {
 }
 
 // ---- Compositions ----
-function snapPlayer(p) {
-  return { name: p.name, team: p.team, rarity: p.rarity, positions: [...(p.positions || [])], nat: p.nat || "FRA",
-    note: getPlayerNote(p), stats: getPlayerStats(p) };
+function snapPlayer(p, captain = false) {
+  const o = { name: p.name, team: p.team, rarity: p.rarity, positions: [...(p.positions || [])], nat: p.nat || "FRA",
+    note: getPlayerNote(p) + (captain ? CAPTAIN_BONUS : 0), stats: getPlayerStats(p) };
+  if (captain) o.captain = true;   // le brassard apparaît sur la carte, chez les deux joueurs
+  return o;
 }
 
 function versusRosterReady() {
@@ -4154,7 +4222,7 @@ function versusRosterReady() {
 function buildVersusRoster() {
   return {
     banc: currentBanc,
-    titulaires: EQUIPE_SLOTS.filter(s => !s.remplacant).map(s => ({ id: s.id, p: snapPlayer(equipe[s.id]) })),
+    titulaires: EQUIPE_SLOTS.filter(s => !s.remplacant).map(s => ({ id: s.id, p: snapPlayer(equipe[s.id], getCardKey(equipe[s.id]) === currentCaptainKey()) })),
     bench: getBancSlots().filter(s => equipe[s.id]).map(s => ({ id: s.id, p: snapPlayer(equipe[s.id]) }))
   };
 }

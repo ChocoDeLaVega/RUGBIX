@@ -624,7 +624,8 @@ html, body {
 #album-rarity-filter-select,
 #note-order-select,
 #album-note-order-select,
-#match-opponent-select {
+#match-opponent-select,
+#captain-select {
   padding: 0.45rem 0.8rem;
   border-radius: 8px;
   border: 1px solid rgba(255,255,255,0.15);
@@ -655,7 +656,8 @@ html, body {
 #album-rarity-filter-select:hover,
 #note-order-select:hover,
 #album-note-order-select:hover,
-#match-opponent-select:hover {
+#match-opponent-select:hover,
+#captain-select:hover {
   border-color: var(--gold);
   background-color: rgba(255,255,255,0.1);
 }
@@ -672,7 +674,8 @@ html, body {
 #album-rarity-filter-select:focus,
 #note-order-select:focus,
 #album-note-order-select:focus,
-#match-opponent-select:focus {
+#match-opponent-select:focus,
+#captain-select:focus {
   outline: none;
   border-color: var(--gold);
   box-shadow: 0 0 0 2px rgba(255,209,0,0.25);
@@ -691,7 +694,8 @@ html, body {
 #album-rarity-filter-select option,
 #note-order-select option,
 #album-note-order-select option,
-#match-opponent-select option {
+#match-opponent-select option,
+#captain-select option {
   background: #1a1c2e;
   color: #fff;
 }
@@ -4068,3 +4072,19 @@ textarea.contact-input {
 .photo-diag-line.ko { color: #ffcf8a; background: rgba(255,170,0,0.08); border-color: rgba(255,170,0,0.4); }
 
 .versus-sync { margin: -0.4rem 0 0.8rem; text-align: center; }
+
+/* ===== CAPITAINE ===== */
+.captain-selector { margin-top: 0.6rem; }
+.captain-hint { font-size: 0.74rem; color: rgba(255,255,255,0.55); }
+.captain-select:disabled, #captain-select:disabled { opacity: 0.55; cursor: not-allowed; }
+.mini-v2, .card { position: relative; }
+.captain-badge { position: absolute; top: -7px; right: -7px; z-index: 4; width: 22px; height: 22px; filter: drop-shadow(0 1px 3px rgba(0,0,0,0.6)); pointer-events: none; }
+.captain-badge svg { width: 100%; height: 100%; display: block; }
+.zoomed-card .captain-badge { top: 6px; right: 6px; width: 30px; height: 30px; }
+.mini-captain { box-shadow: 0 0 0 2px #ffd700, 0 0 12px rgba(255,215,0,0.55); }
+.mini-note.boosted { box-shadow: 0 0 0 2px #fff, 0 0 8px rgba(255,215,0,0.9); }
+.captain-preview-note { margin-top: 0.6rem; padding: 0.5rem 0.7rem; font-size: 0.76rem; font-weight: 700; text-align: center; color: #ffd700; background: rgba(255,215,0,0.1); border: 1px solid rgba(255,215,0,0.35); border-radius: 8px; }
+.mini-v2 > .captain-badge { top: -11px; right: auto; left: 50%; transform: translateX(-50%); width: 24px; height: 24px; }
+#equipe-preview-content { flex-wrap: wrap; justify-content: center; }
+.captain-preview-note { flex: 0 0 100%; }
+.mini-v2 > .captain-badge { top: 4px; width: 20px; height: 20px; }
