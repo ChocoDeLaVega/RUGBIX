@@ -4088,3 +4088,16 @@ textarea.contact-input {
 #equipe-preview-content { flex-wrap: wrap; justify-content: center; }
 .captain-preview-note { flex: 0 0 100%; }
 .mini-v2 > .captain-badge { top: 4px; width: 20px; height: 20px; }
+
+/* ===== ADMIN : PROCHAIN CLUB DU PACK CLUB ===== */
+.clubpack-next { margin-bottom: 0.9rem; padding: 0.8rem 0.9rem; text-align: center; background: rgba(255,215,0,0.08); border: 1px solid rgba(255,215,0,0.35); border-radius: 10px; }
+.clubpack-next-label { font-size: 0.7rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: rgba(255,255,255,0.55); }
+.clubpack-next-name { margin: 0.3rem 0; font-size: 1.15rem; color: #fff; display: flex; align-items: center; justify-content: center; gap: 0.5rem; }
+.clubpack-next-when { font-size: 0.78rem; color: rgba(255,255,255,0.7); }
+.clubpack-next-when strong { color: var(--gold); font-variant-numeric: tabular-nums; }
+.clubpack-row { display: flex; align-items: center; gap: 0.5rem; padding: 0.35rem 0; font-size: 0.8rem; color: #fff; border-top: 1px solid rgba(255,255,255,0.07); }
+.clubpack-day { min-width: 8.5rem; color: rgba(255,255,255,0.55); }
+.clubpack-now { border-top: 0; padding-top: 0; }
+.clubpack-dot { display: inline-block; width: 0.7rem; height: 0.7rem; border-radius: 50%; border: 1px solid rgba(255,255,255,0.5); flex: none; }
+.clubpack-sub { margin: 0.8rem 0 0.2rem; font-size: 0.7rem; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: rgba(255,255,255,0.45); }
+.clubpack-note { margin: 0.7rem 0 0; font-size: 0.7rem; line-height: 1.5; color: rgba(255,255,255,0.45); }

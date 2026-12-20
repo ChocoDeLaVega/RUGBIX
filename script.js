@@ -1083,6 +1083,54 @@ function getClubOfTheDay(dayStr = getTodayStr()) {
   return order[((dayNumber % n) + n) % n];
 }
 
+// Jour de référence (UTC, comme les packs quotidiens) décalé de n jours
+function clubPackDayStr(offsetDays) {
+  const [y, m, d] = getTodayStr().split("-").map(Number);
+  return new Date(Date.UTC(y, m - 1, d + offsetDays)).toISOString().slice(0, 10);
+}
+
+// Carte Admin : club actuel du Pack Club, prochain club, heure du changement et calendrier des jours suivants
+function adminClubPackCardHtml() {
+  const club = k => (k && TEAMS[k]) ? `<span class="clubpack-dot" style="background:${TEAMS[k].color}"></span><strong>${escapeHtml(TEAMS[k].name)}</strong>` : "<strong>—</strong>";
+  const today = getClubOfTheDay(clubPackDayStr(0));
+  if (!today) return `<div class="admin-card"><h3>🏟️ Pack Club</h3><p class="clubpack-note">Aucun club n'a assez de joueurs (${CLUB_PACK_MIN_PLAYERS} minimum, légendes exclues) pour alimenter le pack.</p></div>`;
+  const resetAt = Date.now() + msUntilNextDailyReset();
+  const hhmm = ms => new Date(ms).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  const upcoming = [2, 3, 4, 5, 6].map(i => {
+    const t = resetAt + (i - 1) * 86400000;
+    const raw = new Date(t).toLocaleDateString("fr-FR", { weekday: "short", day: "numeric", month: "short" });
+    const label = raw.charAt(0).toUpperCase() + raw.slice(1);
+    return `<div class="clubpack-row"><span class="clubpack-day">${escapeHtml(label)}</span>${club(getClubOfTheDay(clubPackDayStr(i)))}</div>`;
+  }).join("");
+  return `
+    <div class="admin-card" id="admin-clubpack-card">
+      <h3>🏟️ Pack Club</h3>
+      <div class="clubpack-next">
+        <div class="clubpack-next-label">Prochain club</div>
+        <div class="clubpack-next-name">${club(getClubOfTheDay(clubPackDayStr(1)))}</div>
+        <div class="clubpack-next-when">dans <strong id="admin-clubpack-countdown">—</strong> (à ${hhmm(resetAt)}, heure de ton appareil)</div>
+      </div>
+      <div class="clubpack-row clubpack-now"><span class="clubpack-day">En vente maintenant</span>${club(today)}</div>
+      <div class="clubpack-sub">Les jours suivants</div>
+      ${upcoming}
+      <p class="clubpack-note">Calculé avec les joueurs actuels de la base : si tu ajoutes ou retires des joueurs d'un club, le calendrier peut changer.</p>
+    </div>`;
+}
+
+let adminClubPackTimer = null;
+function startAdminClubPackCountdown() {
+  if (adminClubPackTimer) clearInterval(adminClubPackTimer);
+  const tick = () => {
+    const el = document.getElementById("admin-clubpack-countdown");
+    if (!el) { clearInterval(adminClubPackTimer); adminClubPackTimer = null; return; }
+    const ms = msUntilNextDailyReset(), p = n => String(n).padStart(2, "0");
+    el.textContent = `${p(Math.floor(ms / 3600000))}:${p(Math.floor(ms / 60000) % 60)}:${p(Math.floor(ms / 1000) % 60)}`;
+    if (ms < 1500) setTimeout(() => { const card = document.getElementById("admin-clubpack-card"); if (card) card.outerHTML = adminClubPackCardHtml(); startAdminClubPackCountdown(); }, 1600);   // minuit UTC passé : la carte se met à jour
+  };
+  tick();
+  adminClubPackTimer = setInterval(tick, 1000);
+}
+
 // Tire les cartes : joueurs du club uniquement, légendes exclues, sans doublon dans le pack,
 // selon les chances de rareté du pack.
 function drawClubPackCards(pack, clubKey) {
@@ -4921,6 +4969,8 @@ async function renderAdmin() {
         </div>
       </div>
 
+      ${adminClubPackCardHtml()}
+
       <div class="admin-card">
         <h3>💰 Envoyer des RUGBIZ</h3>
         <div class="admin-form">
@@ -5279,6 +5329,7 @@ async function loadAdminHistory() {
 }
 
 function bindAdminEvents() {
+  startAdminClubPackCountdown();
   // Charger l'historique
   loadAdminHistory();
 
