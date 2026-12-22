@@ -256,12 +256,9 @@ function setupProgressSync() {
       captainKey = data.captain ? resolveKey(data.captain) : null;
 
       if (data.equipe) {
-        equipe = {};
-        for (const [slotId, key] of Object.entries(data.equipe)) {
-          const rk = resolveKey(key);
-          const player = PLAYERS.find(p => getCardKey(p) === rk);
-          if (player) equipe[slotId] = player;
-        }
+        const r = restoreEquipe(data.equipe);
+        equipe = r.eq;
+        if (r.cleaned) saveData();
       } else {
         equipe = {};
       }
@@ -296,12 +293,9 @@ async function loadProgressFromFirebase() {
       captainKey = data.captain ? resolveKey(data.captain) : null;
       // Restaurer l'équipe : on stocke { slotId: "name|team" } et on retrouve le joueur
       if (data.equipe) {
-        equipe = {};
-        for (const [slotId, key] of Object.entries(data.equipe)) {
-          const rk = resolveKey(key);
-          const player = PLAYERS.find(p => getCardKey(p) === rk);
-          if (player) equipe[slotId] = player;
-        }
+        const r = restoreEquipe(data.equipe);
+        equipe = r.eq;
+        if (r.cleaned) saveData();
       }
       if (keysMoved) saveData();
       // Historique des matchs (les 10 plus récents) et statistiques cumulées
@@ -344,17 +338,39 @@ async function loadProgressFromFirebase() {
 }
 
 // Sauvegarder la progression (debounce 1.5s) — merge pour ne jamais écraser d'autres champs
+// Reconstruit la composition depuis l'enregistrement : un joueur n'occupe qu'un seul poste (titulaires prioritaires sur le banc)
+function restoreEquipe(saved) {
+  const eq = {}, seen = new Set();
+  let cleaned = false;
+  const isBench = id => /^r\d+$/.test(id);
+  const entries = Object.entries(saved || {}).filter(([, key]) => typeof key === "string").sort(([a], [b]) => (isBench(a) ? 1 : 0) - (isBench(b) ? 1 : 0));
+  for (const [slotId, key] of entries) {
+    const rk = resolveKey(key);
+    const player = PLAYERS.find(p => getCardKey(p) === rk);
+    if (!player) continue;
+    if (seen.has(rk)) { cleaned = true; continue; }
+    seen.add(rk);
+    eq[slotId] = player;
+  }
+  return { eq, cleaned };
+}
+
+// Composition enregistrée : { poste: "nom|club" }. Les postes vides sont explicitement SUPPRIMÉS : l'enregistrement se fait
+// par fusion, donc sans cela un joueur retiré ou déplacé resterait enregistré dans son ancien poste (et réapparaîtrait).
+function serializeEquipe() {
+  const ids = new Set([...EQUIPE_SLOTS.map(s => s.id), "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", ...Object.keys(equipe)]);
+  const out = {};
+  ids.forEach(id => { out[id] = equipe[id] ? getCardKey(equipe[id]) : firebase.firestore.FieldValue.delete(); });
+  return out;
+}
+
 function saveData() {
   if (!currentUser) return;
   clearTimeout(saveTimeout);
   saveTimeout = setTimeout(async () => {
     try {
       isSavingLocally = true;
-      // Sérialiser l'équipe en { slotId: "name|team" }
-      const equipeSerialized = {};
-      for (const [slotId, player] of Object.entries(equipe)) {
-        if (player) equipeSerialized[slotId] = getCardKey(player);
-      }
+      const equipeSerialized = serializeEquipe();
       await db.collection("users").doc(currentUser.uid).set({
         collection,
         coins,
@@ -383,10 +399,7 @@ async function saveToFirebase() {
   if (!currentUser) return;
   try {
     isSavingLocally = true;
-    const equipeSerialized = {};
-    for (const [slotId, player] of Object.entries(equipe)) {
-      if (player) equipeSerialized[slotId] = getCardKey(player);
-    }
+    const equipeSerialized = serializeEquipe();
     await db.collection("users").doc(currentUser.uid).set({
       collection,
       coins,
@@ -674,6 +687,8 @@ function getAuthError(code) {
 function init() {
   renderPacks();
   startClubPackTicker();
+  setupStatsTab();
+  setupEquipeDnd();
   setupMatchSubtabs();
   versusInit();
   setupTabs();
@@ -845,6 +860,104 @@ function updateCoinsDisplay() {
 // ---------------------------------------------------------
 // ONGLETS
 // ---------------------------------------------------------
+// =========================================================
+// ONGLET STATS > STATS ALBUM : cartes obtenues / total, avec pourcentage, par rareté, club, nationalité et poste
+// ===== STATS ALBUM : DEBUT =====
+const STAT_NAT_ALIASES = { COD: "RDC", CAM: "CMR", TON: "TGA", ZWE: "ZIM" };          // codes différents pour un même pays
+const STAT_POSTE_FIXES = { "Trosième ligne": "Troisième ligne", "Arière": "Arrière" };  // fautes de frappe de la base
+const STAT_RARITY_COLORS = { commune: "#9e9e9e", rare: "#05DF72", epique: "#b44bd6", international: "#3b82f6", legendaire: "#ffd700" };
+let statsSub = "album";
+let statsAlbumSort = "pct-desc";
+
+// « 12 / 48 » -> « 25 % » (une décimale au besoin ; « 100 % » seulement si tout est obtenu)
+function pctText(n, t) {
+  if (!t) return "0 %";
+  let r = Math.round((n / t) * 1000) / 10;
+  if (n < t && r >= 100) r = 99.9;
+  return String(r).replace(".", ",") + " %";
+}
+
+// Compte, pour chaque catégorie, les cartes obtenues et le total (mêmes règles que « Mon Club » et l'Album)
+function computeAlbumStats() {
+  const owned = p => getEntry(getCardKey(p)).count > 0;
+  const groups = { rarity: {}, club: {}, nat: {}, poste: {} };
+  const bump = (g, k, p) => { const o = g[k] || (g[k] = { owned: 0, total: 0 }); o.total++; if (owned(p)) o.owned++; };
+  let totalOwned = 0;
+  PLAYERS.forEach(p => {
+    const nat = String(p.nat || "?").toUpperCase().trim();
+    const pos = (p.positions && p.positions[0]) || "?";
+    bump(groups.rarity, p.rarity, p);
+    bump(groups.club, p.team, p);
+    bump(groups.nat, STAT_NAT_ALIASES[nat] || nat, p);
+    bump(groups.poste, STAT_POSTE_FIXES[pos] || pos, p);
+    if (owned(p)) totalOwned++;
+  });
+  let copies = 0, doubles = 0;
+  new Set(PLAYERS.map(getCardKey)).forEach(k => { const c = getEntry(k).count; if (c > 0) { copies += c; doubles += c - 1; } });
+  return { groups, totalOwned, total: PLAYERS.length, copies, doubles };
+}
+
+function statRowHtml(labelHtml, o, color) {
+  const pct = o.total ? (o.owned / o.total) * 100 : 0;
+  return `<div class="stat-row${o.total && o.owned === o.total ? " complete" : ""}">
+    <div class="stat-row-top"><span class="stat-label">${labelHtml}</span>
+      <span class="stat-figures"><strong>${o.owned}</strong> / ${o.total} <span class="stat-pct">${pctText(o.owned, o.total)}</span></span></div>
+    <div class="stat-bar"><span style="width:${pct}%;background:${color}"></span></div></div>`;
+}
+
+function renderStatsAlbum() {
+  const box = document.getElementById("stats-album-container");
+  if (!box) return;
+  const st = computeAlbumStats();
+  const sortRows = rows => rows.sort((a, b) => {
+    const pa = a.o.total ? a.o.owned / a.o.total : 0, pb = b.o.total ? b.o.owned / b.o.total : 0;
+    switch (statsAlbumSort) {
+      case "pct-asc": return pa - pb || a.label.localeCompare(b.label);
+      case "name": return a.label.localeCompare(b.label);
+      case "owned-desc": return b.o.owned - a.o.owned || a.label.localeCompare(b.label);
+      case "total-desc": return b.o.total - a.o.total || a.label.localeCompare(b.label);
+      default: return pb - pa || b.o.total - a.o.total || a.label.localeCompare(b.label);   // pourcentage décroissant
+    }
+  });
+
+  const rarityRows = Object.keys(RARITIES).filter(r => st.groups.rarity[r]).map(r =>
+    statRowHtml(`<span class="stat-dot" style="background:${STAT_RARITY_COLORS[r] || RARITIES[r].color}"></span>${escapeHtml(RARITIES[r].label)}`, st.groups.rarity[r], STAT_RARITY_COLORS[r] || RARITIES[r].color)).join("");
+  const clubRows = sortRows(Object.entries(st.groups.club).map(([k, o]) => ({ label: TEAMS[k] ? TEAMS[k].name : k, o, color: TEAMS[k] ? TEAMS[k].color : "#888" })))
+    .map(r => statRowHtml(`<span class="stat-dot" style="background:${r.color}"></span>${escapeHtml(r.label)}`, r.o, r.color)).join("");
+  const natRows = sortRows(Object.entries(st.groups.nat).map(([k, o]) => ({ key: k, label: NATIONALITIES[k] || k, o })))
+    .map(r => statRowHtml(`${getFlagEmoji(r.key)} ${escapeHtml(r.label)}`, r.o, "#05DF72")).join("");
+  const posteRows = sortRows(Object.entries(st.groups.poste).map(([k, o]) => ({ label: k, o })))
+    .map(r => statRowHtml(escapeHtml(r.label), r.o, "#ffd700")).join("");
+
+  box.innerHTML = `
+    <div class="stats-kpis">
+      <div class="stats-kpi"><div class="stats-kpi-label">Cartes obtenues</div>
+        <div class="stats-kpi-value"><strong>${st.totalOwned}</strong> / ${st.total}</div><div class="stats-kpi-pct">${pctText(st.totalOwned, st.total)}</div></div>
+      <div class="stats-kpi"><div class="stats-kpi-label">Exemplaires possédés</div>
+        <div class="stats-kpi-value"><strong>${st.copies}</strong></div><div class="stats-kpi-pct">dont ${st.doubles} en doublon</div></div>
+    </div>
+    <div class="stats-album-grid">
+      <section class="stats-section"><h3>💎 Par rareté</h3>${rarityRows}</section>
+      <section class="stats-section"><h3>🏟️ Par club</h3>${clubRows}</section>
+      <section class="stats-section"><h3>🌍 Par nationalité</h3>${natRows}</section>
+      <section class="stats-section"><h3>🏉 Par poste <small>(poste principal)</small></h3>${posteRows}</section>
+    </div>`;
+  const sel = document.getElementById("stats-sort-select");
+  if (sel) sel.value = statsAlbumSort;
+}
+
+function renderStats() {
+  document.querySelectorAll(".stats-subtab").forEach(b => b.classList.toggle("active", b.dataset.sub === statsSub));
+  if (statsSub === "album") renderStatsAlbum();
+}
+
+function setupStatsTab() {
+  const sel = document.getElementById("stats-sort-select");
+  if (sel) sel.addEventListener("change", () => { statsAlbumSort = sel.value; renderStatsAlbum(); });
+  document.querySelectorAll(".stats-subtab").forEach(b => b.addEventListener("click", () => { statsSub = b.dataset.sub; renderStats(); }));
+}
+// ===== STATS ALBUM : FIN =====
+
 function setupTabs() {
   document.querySelectorAll(".nav-btn").forEach(btn => {
     btn.addEventListener("click", () => {
@@ -856,6 +969,7 @@ function setupTabs() {
       if (btn.dataset.tab === "album") { updateSecondaryFilters("album"); renderAlbum(); }
       if (btn.dataset.tab === "equipe") renderEquipe();
       if (btn.dataset.tab === "match") renderMatchTab();
+      if (btn.dataset.tab === "stats") renderStats();
       if (btn.dataset.tab !== "match") versusStopLobby();
       if (btn.dataset.tab === "admin" && isAdmin()) renderAdmin();
     });
@@ -2900,6 +3014,193 @@ function buildPitchSlot(slot, player) {
   return el;
 }
 
+// =========================================================
+// GLISSER-DÉPOSER : déplacer ou échanger les joueurs entre les postes (titulaires et remplaçants)
+// et avec les noms de la liste de choix. Règle : un joueur ne peut occuper qu'un poste qu'il sait jouer ;
+// un échange n'est possible que si chacun peut jouer le poste de l'autre (poste en commun).
+// Souris : on attrape et on glisse. Écran tactile : appui long, puis on glisse.
+// ===== DND : DEBUT =====
+function findSlot(id) { return getBancSlots().find(s => s.id === id) || EQUIPE_SLOTS.find(s => s.id === id) || null; }
+
+function slotAccepts(slot, player) {
+  const postes = slot.remplacant ? slot.postes : [slot.poste];
+  return (player.positions || []).some(p => postes.includes(p));
+}
+
+function slotText(slot) {
+  return slot.remplacant ? `remplaçant n°${slot.num} (${String(slot.label).replace("\n", " ")})` : `${slot.label} (n°${slot.num})`;
+}
+
+function slotOfKey(key) {
+  for (const [id, p] of Object.entries(equipe)) {
+    if (getCardKey(p) === key) { const sl = findSlot(id); if (sl) return sl; }
+  }
+  return null;
+}
+
+// Décide ce que donnerait un dépôt. src = { player, slotId|null }, tgt = { player|null, slotId|null }
+// Retourne { ok, changes: { slotId: joueur|null }, error }
+function resolveDrop(src, tgt) {
+  const fail = error => ({ ok: false, changes: {}, error });
+  if (!src.slotId && !tgt.slotId) return fail("");                                  // nom de la liste sur nom de la liste
+  if (src.slotId && src.slotId === tgt.slotId) return fail("");                     // déposé sur lui-même
+  if (!src.slotId) {                                                               // un joueur de la liste vient sur un poste
+    const T = findSlot(tgt.slotId);
+    if (!slotAccepts(T, src.player)) return fail(`${src.player.name} ne peut pas jouer au poste « ${slotText(T)} ».`);
+    return { ok: true, changes: { [T.id]: src.player } };
+  }
+  const S = findSlot(src.slotId);
+  if (!tgt.slotId) {                                                               // un joueur du terrain est déposé sur un nom libre de la liste
+    if (!slotAccepts(S, tgt.player)) return fail(`${tgt.player.name} ne peut pas jouer au poste « ${slotText(S)} ».`);
+    return { ok: true, changes: { [S.id]: tgt.player } };
+  }
+  const T = findSlot(tgt.slotId);
+  if (!slotAccepts(T, src.player)) return fail(`${src.player.name} ne peut pas jouer au poste « ${slotText(T)} ».`);
+  if (!tgt.player) return { ok: true, changes: { [S.id]: null, [T.id]: src.player } };   // déplacement vers un poste vide
+  if (!slotAccepts(S, tgt.player)) return fail(`Échange impossible : ${tgt.player.name} ne peut pas jouer au poste « ${slotText(S)} ».`);
+  return { ok: true, changes: { [S.id]: tgt.player, [T.id]: src.player } };                // échange
+}
+
+let dnd = null;                 // glisser-déposer en cours
+let dndSuppressClick = false;   // évite d'ouvrir la liste juste après un dépôt
+let dndBound = false;
+let dndKeyMap = null;
+
+function dndPlayerFromKey(key) {
+  if (!dndKeyMap) dndKeyMap = new Map(PLAYERS.map(p => [getCardKey(p), p]));
+  return dndKeyMap.get(key) || null;
+}
+
+// Ce que représente un élément de la page : { player, slotId } (poste du terrain / du banc, ou nom de la liste)
+function dndDescribe(el) {
+  const slotEl = el && el.closest ? el.closest(".pitch-slot[data-slot-id]") : null;
+  if (slotEl) {
+    const id = slotEl.dataset.slotId;
+    return { el: slotEl, kind: "slot", slotId: id, player: equipe[id] || null };
+  }
+  const rowEl = el && el.closest ? el.closest(".player-select-row[data-key]") : null;
+  if (rowEl) {
+    const p = dndPlayerFromKey(rowEl.dataset.key);
+    const sl = p ? slotOfKey(getCardKey(p)) : null;
+    return { el: rowEl, kind: "row", slotId: sl ? sl.id : null, player: p };
+  }
+  return null;
+}
+
+function showEquipeToast(msg) {
+  let t = document.getElementById("equipe-toast");
+  if (!t) { t = document.createElement("div"); t.id = "equipe-toast"; t.className = "equipe-toast"; document.body.appendChild(t); }
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(showEquipeToast.timer);
+  showEquipeToast.timer = setTimeout(() => t.classList.remove("show"), 3200);
+}
+
+function dndStart() {
+  if (!dnd || dnd.started) return;
+  dnd.started = true;
+  dndKeyMap = null;
+  const r = dnd.srcEl.getBoundingClientRect();
+  const ghost = dnd.srcEl.cloneNode(true);
+  ghost.classList.add("dnd-ghost");
+  ghost.style.width = r.width + "px"; ghost.style.height = r.height + "px";
+  document.body.appendChild(ghost);
+  dnd.ghost = ghost; dnd.offX = dnd.x - r.left; dnd.offY = dnd.y - r.top;
+  dnd.srcEl.classList.add("dnd-source");
+  document.body.classList.add("dnd-active");
+  // postes et noms qui peuvent recevoir ce joueur : contour vert ; les autres sont estompés
+  const src = { player: dnd.player, slotId: dnd.slotId };
+  document.querySelectorAll(".pitch-slot[data-slot-id], .player-select-row[data-key]").forEach(el => {
+    if (el === dnd.srcEl) return;
+    const d = dndDescribe(el);
+    const plan = d ? resolveDrop(src, { player: d.player, slotId: d.slotId }) : { ok: false };
+    el.classList.add(plan.ok ? "dnd-valid" : "dnd-invalid");
+  });
+  dnd.scrollTimer = setInterval(() => {   // défilement automatique près des bords de l'écran
+    if (!dnd) return;
+    if (dnd.y < 70) window.scrollBy(0, -16); else if (dnd.y > window.innerHeight - 70) window.scrollBy(0, 16);
+  }, 16);
+  dndMove();
+}
+
+function dndMove() {
+  if (!dnd || !dnd.started) return;
+  dnd.ghost.style.left = (dnd.x - dnd.offX) + "px";
+  dnd.ghost.style.top = (dnd.y - dnd.offY) + "px";
+  const under = document.elementFromPoint(dnd.x, dnd.y);
+  const d = dndDescribe(under);
+  const over = d && d.el !== dnd.srcEl ? d.el : null;
+  if (dnd.over !== over) {
+    if (dnd.over) dnd.over.classList.remove("dnd-over");
+    if (over) over.classList.add("dnd-over");
+    dnd.over = over;
+  }
+}
+
+function dndCleanup() {
+  if (!dnd) return;
+  clearTimeout(dnd.timer); clearInterval(dnd.scrollTimer);
+  if (dnd.ghost) dnd.ghost.remove();
+  document.body.classList.remove("dnd-active");
+  document.querySelectorAll(".dnd-source, .dnd-valid, .dnd-invalid, .dnd-over").forEach(el => el.classList.remove("dnd-source", "dnd-valid", "dnd-invalid", "dnd-over"));
+  dnd = null;
+}
+
+function dndDrop() {
+  const was = dnd;
+  const under = document.elementFromPoint(was.x, was.y);
+  const d = dndDescribe(under);
+  dndCleanup();
+  dndSuppressClick = true; setTimeout(() => { dndSuppressClick = false; }, 300);
+  if (!d || d.el === was.srcEl) return;
+  if (versusLocked()) return;
+  const plan = resolveDrop({ player: was.player, slotId: was.slotId }, { player: d.player, slotId: d.slotId });
+  if (!plan.ok) { if (plan.error) showEquipeToast("⚠️ " + plan.error); return; }
+  const panel = document.getElementById("equipe-select-panel");
+  const reopen = panel && !panel.classList.contains("hidden") ? currentSlotId : null;
+  Object.entries(plan.changes).forEach(([id, p]) => { if (p) equipe[id] = p; else delete equipe[id]; });
+  renderEquipe();
+  saveData();
+  if (reopen) { const sl = findSlot(reopen); if (sl) openPlayerSelect(sl); }
+}
+
+function setupEquipeDnd() {
+  if (dndBound) return;
+  dndBound = true;
+  const root = document.getElementById("tab-equipe");
+  if (!root) return;
+  root.addEventListener("dragstart", e => e.preventDefault());   // pas de glisser natif du navigateur (images...)
+  root.addEventListener("pointerdown", e => {
+    if (versusLocked() || (e.pointerType === "mouse" && e.button !== 0)) return;
+    const slotEl = e.target.closest(".pitch-slot-filled[data-slot-id]");
+    const rowEl = slotEl ? null : e.target.closest(".player-select-row[data-key]");
+    let player = null, slotId = null, srcEl = null;
+    if (slotEl) { slotId = slotEl.dataset.slotId; player = equipe[slotId]; srcEl = slotEl; }
+    else if (rowEl) { player = dndPlayerFromKey(rowEl.dataset.key); const sl = player ? slotOfKey(getCardKey(player)) : null; slotId = sl ? sl.id : null; srcEl = rowEl; }
+    if (!player) return;
+    dnd = { player, slotId, srcEl, x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, pointerId: e.pointerId, touch: e.pointerType !== "mouse", started: false };
+    if (dnd.touch) dnd.timer = setTimeout(dndStart, 320);   // appui long
+  });
+  document.addEventListener("pointermove", e => {
+    if (!dnd || e.pointerId !== dnd.pointerId) return;
+    dnd.x = e.clientX; dnd.y = e.clientY;
+    const moved = Math.hypot(dnd.x - dnd.sx, dnd.y - dnd.sy);
+    if (!dnd.started) {
+      if (dnd.touch) { if (moved > 10) dndCleanup(); }       // le doigt bouge avant l'appui long : c'est un défilement
+      else if (moved > 5) dndStart();
+    } else { e.preventDefault(); dndMove(); }
+  });
+  document.addEventListener("pointerup", e => {
+    if (!dnd || e.pointerId !== dnd.pointerId) return;
+    if (dnd.started) { dnd.x = e.clientX; dnd.y = e.clientY; dndDrop(); } else dndCleanup();
+  });
+  document.addEventListener("pointercancel", () => { if (dnd) dndCleanup(); });
+  document.addEventListener("touchmove", e => { if (dnd && dnd.started) e.preventDefault(); }, { passive: false });   // pas de défilement pendant le glisser
+  document.addEventListener("contextmenu", e => { if (dnd) e.preventDefault(); });
+  document.addEventListener("click", e => { if (dndSuppressClick) { e.preventDefault(); e.stopPropagation(); dndSuppressClick = false; } }, true);
+}
+// ===== DND : FIN =====
+
 // Met à jour le panneau d'aperçu à droite avec la carte complète (+ sous-stats) du joueur
 function updateEquipePreview(player) {
   const content = document.getElementById("equipe-preview-content");
@@ -3053,6 +3354,7 @@ function buildPlayerSelectRow(player, slot) {
 
   const row = document.createElement("div");
   row.className = "player-select-row" + (isSelected ? " player-in-team" : "");
+  row.dataset.key = getCardKey(player);
 
   row.innerHTML = `
     <div class="psr-rarity" style="background:${rarityConfig.color}; color:${player.rarity==='legendaire'?'#fff':'#fff'}">${rarityConfig.label}</div>

@@ -107,6 +107,7 @@ const db = firebase.firestore();
       <button class="nav-btn" data-tab="equipe">🏉 MON ÉQUIPE</button>
       <button class="nav-btn" data-tab="match">⚔️ MATCH</button>
       <button class="nav-btn" data-tab="album">📖 ALBUM</button>
+      <button class="nav-btn" data-tab="stats">📊 STATS</button>
       <button class="nav-btn hidden" id="admin-nav-btn" data-tab="admin">⚙️ ADMIN</button>
     </nav>
 
@@ -182,6 +183,7 @@ const db = firebase.firestore();
           <select id="captain-select"></select>
           <span id="captain-hint" class="captain-hint"></span>
         </div>
+        <div class="equipe-dnd-hint">↔️ Glisse un joueur sur un autre poste (ou sur un nom de la liste) pour le déplacer ou l'échanger — il faut un poste en commun. Sur téléphone : appui long, puis glisse.</div>
         <div id="equipe-lock" class="equipe-lock hidden"></div>
         <div id="equipe-stats" class="equipe-stats"></div>
         <div id="pitch-container"></div>
@@ -242,6 +244,27 @@ const db = firebase.firestore();
       </section>
 
       <!-- ===== ONGLET ADMIN ===== -->
+      <section id="tab-stats" class="tab-content">
+        <div class="section-header">
+          <h1 class="section-title">Stats</h1>
+        </div>
+        <div class="stats-subtabs">
+          <button class="stats-subtab active" data-sub="album">📖 Stats Album</button>
+        </div>
+        <div class="sort-controls">
+          <label for="stats-sort-select">Trier par :</label>
+          <select id="stats-sort-select">
+            <option value="pct-desc">Pourcentage (décroissant)</option>
+            <option value="pct-asc">Pourcentage (croissant)</option>
+            <option value="owned-desc">Nombre obtenu (décroissant)</option>
+            <option value="total-desc">Nombre de cartes du jeu (décroissant)</option>
+            <option value="name">Nom (A → Z)</option>
+          </select>
+          <span class="stats-sort-hint">s'applique aux clubs, nationalités et postes</span>
+        </div>
+        <div id="stats-album-container"></div>
+      </section>
+
       <section id="tab-admin" class="tab-content">
         <div class="section-header">
           <h1 class="section-title">⚙️ Administration</h1>
