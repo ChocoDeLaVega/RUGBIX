@@ -863,8 +863,7 @@ function updateCoinsDisplay() {
 // =========================================================
 // ONGLET STATS > STATS ALBUM : cartes obtenues / total, avec pourcentage, par rareté, club, nationalité et poste
 // ===== STATS ALBUM : DEBUT =====
-const STAT_NAT_ALIASES = { COD: "RDC", CAM: "CMR", TON: "TGA", ZWE: "ZIM" };          // codes différents pour un même pays
-const STAT_POSTE_FIXES = { "Trosième ligne": "Troisième ligne", "Arière": "Arrière" };  // fautes de frappe de la base
+const STAT_NAT_NAMES = { ROU: "Roumanie", JAP: "Japon", CIV: "Côte d'Ivoire" };        // pays absents de la liste d'Admin
 const STAT_RARITY_COLORS = { commune: "#9e9e9e", rare: "#05DF72", epique: "#b44bd6", international: "#3b82f6", legendaire: "#ffd700" };
 let statsSub = "album";
 let statsAlbumSort = "pct-desc";
@@ -880,16 +879,13 @@ function pctText(n, t) {
 // Compte, pour chaque catégorie, les cartes obtenues et le total (mêmes règles que « Mon Club » et l'Album)
 function computeAlbumStats() {
   const owned = p => getEntry(getCardKey(p)).count > 0;
-  const groups = { rarity: {}, club: {}, nat: {}, poste: {} };
+  const groups = { rarity: {}, club: {}, nat: {} };
   const bump = (g, k, p) => { const o = g[k] || (g[k] = { owned: 0, total: 0 }); o.total++; if (owned(p)) o.owned++; };
   let totalOwned = 0;
   PLAYERS.forEach(p => {
-    const nat = String(p.nat || "?").toUpperCase().trim();
-    const pos = (p.positions && p.positions[0]) || "?";
     bump(groups.rarity, p.rarity, p);
     bump(groups.club, p.team, p);
-    bump(groups.nat, STAT_NAT_ALIASES[nat] || nat, p);
-    bump(groups.poste, STAT_POSTE_FIXES[pos] || pos, p);
+    bump(groups.nat, canonNat(p.nat) || "?", p);
     if (owned(p)) totalOwned++;
   });
   let copies = 0, doubles = 0;
@@ -924,10 +920,8 @@ function renderStatsAlbum() {
     statRowHtml(`<span class="stat-dot" style="background:${STAT_RARITY_COLORS[r] || RARITIES[r].color}"></span>${escapeHtml(RARITIES[r].label)}`, st.groups.rarity[r], STAT_RARITY_COLORS[r] || RARITIES[r].color)).join("");
   const clubRows = sortRows(Object.entries(st.groups.club).map(([k, o]) => ({ label: TEAMS[k] ? TEAMS[k].name : k, o, color: TEAMS[k] ? TEAMS[k].color : "#888" })))
     .map(r => statRowHtml(`<span class="stat-dot" style="background:${r.color}"></span>${escapeHtml(r.label)}`, r.o, r.color)).join("");
-  const natRows = sortRows(Object.entries(st.groups.nat).map(([k, o]) => ({ key: k, label: NATIONALITIES[k] || k, o })))
+  const natRows = sortRows(Object.entries(st.groups.nat).map(([k, o]) => ({ key: k, label: NATIONALITIES[k] || STAT_NAT_NAMES[k] || k, o })))
     .map(r => statRowHtml(`${getFlagEmoji(r.key)} ${escapeHtml(r.label)}`, r.o, "#05DF72")).join("");
-  const posteRows = sortRows(Object.entries(st.groups.poste).map(([k, o]) => ({ label: k, o })))
-    .map(r => statRowHtml(escapeHtml(r.label), r.o, "#ffd700")).join("");
 
   box.innerHTML = `
     <div class="stats-kpis">
@@ -940,7 +934,6 @@ function renderStatsAlbum() {
       <section class="stats-section"><h3>💎 Par rareté</h3>${rarityRows}</section>
       <section class="stats-section"><h3>🏟️ Par club</h3>${clubRows}</section>
       <section class="stats-section"><h3>🌍 Par nationalité</h3>${natRows}</section>
-      <section class="stats-section"><h3>🏉 Par poste <small>(poste principal)</small></h3>${posteRows}</section>
     </div>`;
   const sel = document.getElementById("stats-sort-select");
   if (sel) sel.value = statsAlbumSort;
@@ -2096,7 +2089,7 @@ function sortPlayers(players, mode, tab = "collection") {
 
     case "nationality":
       players.sort((a, b) =>
-        (a.nat || "").localeCompare(b.nat || "") ||
+        canonNat(a.nat).localeCompare(canonNat(b.nat)) ||
         (applyPosteSecondary ? posteRank(a) - posteRank(b) : 0) ||
         a.name.localeCompare(b.name)
       );
@@ -2146,6 +2139,13 @@ function sortPlayers(players, mode, tab = "collection") {
 
 // Liste des nationalités disponibles dans le jeu (code 3 lettres -> nom FR)
 // Utilisée pour la liste déroulante de sélection dans le panneau Admin.
+// Codes qui désignent le même pays : regroupés partout (statistiques, tri par nationalité, drapeaux)
+const NAT_CODE_ALIASES = { RSA: "AFS", COD: "RDC", CAM: "CMR", TON: "TGA", ZWE: "ZIM", GAL: "PDG" };
+function canonNat(code) {
+  const c = String(code || "").toUpperCase().trim();
+  return NAT_CODE_ALIASES[c] || c;
+}
+
 const NATIONALITIES = {
   FRA: "France", ANG: "Angleterre", ECO: "Écosse", IRL: "Irlande",
   ITA: "Italie", ESP: "Espagne", ALL: "Allemagne", POR: "Portugal",
@@ -2155,7 +2155,7 @@ const NATIONALITIES = {
   SAM: "Samoa", ARG: "Argentine", CHI: "Chili", URU: "Uruguay",
   AFS: "Afrique du Sud", ZIM: "Zimbabwe", KEN: "Kenya", CMR: "Cameroun",
   SEN: "Sénégal", COD: "RD Congo", RDC: "RD Congo", NAM: "Namibie",
-  PDG: "Madagascar", USA: "États-Unis", CAN: "Canada"
+  PDG: "Pays de Galles", USA: "États-Unis", CAN: "Canada"
 };
 
 /**
@@ -2175,8 +2175,8 @@ function getFlagEmoji(natCode) {
     "CHI": "cl", "URU": "uy", "USA": "us", "CAN": "ca",
     "SAM": "ws", "TGA": "to", "TON": "to", "FIJ": "fj", "JAP": "jp",
     "SEN": "sn", "CIV": "ci", "ZWE": "zw", "ZIM": "zw",
-    "KEN": "ke", "CMR": "cm", "CAM": "cm", "COD": "cd", "NAM": "na",
-    "POL": "pl"
+    "KEN": "ke", "CMR": "cm", "CAM": "cm", "COD": "cd", "RDC": "cd", "NAM": "na",
+    "POL": "pl", "RSA": "za"
   };
 
   const clean = natCode.toUpperCase().trim();
