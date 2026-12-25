@@ -248,6 +248,7 @@ function setupProgressSync() {
         versusPlayerStats = playerStatsFromArray(data.versusPlayerStats);
         versusStatsVersion++;
         migrateStatsKeys(versusPlayerStats);
+        renderVersusStatsTable();
         if (data.versusRecord) versusRecord = Object.assign({ played: 0, wins: 0, draws: 0, losses: 0 }, data.versusRecord);
         if (Array.isArray(data.versusHistory)) versusHistory = data.versusHistory;
         renderVersusIfVisible();
@@ -941,7 +942,11 @@ function renderStatsAlbum() {
 
 function renderStats() {
   document.querySelectorAll(".stats-subtab").forEach(b => b.classList.toggle("active", b.dataset.sub === statsSub));
+  const album = document.getElementById("stats-album-view"), team = document.getElementById("stats-team-view");
+  if (album) album.classList.toggle("hidden", statsSub !== "album");
+  if (team) team.classList.toggle("hidden", statsSub !== "team");
   if (statsSub === "album") renderStatsAlbum();
+  else { renderPlayerStatsTable(); renderVersusStatsTable(); }   // tableaux des joueurs : matchs classiques et Match Versus
 }
 
 function setupStatsTab() {
@@ -2788,12 +2793,12 @@ function renderStatsTableInto(zoneId, stats, ui, version, title, emptyText, rere
 }
 
 function renderPlayerStatsTable() {
-  renderStatsTableInto("equipe-stats", playerStats, statsUI.main, playerStatsVersion, "📊 Statistiques de mes joueurs",
+  renderStatsTableInto("equipe-stats", playerStats, statsUI.main, playerStatsVersion, "📊 Mes joueurs — Matchs contre l'IA et les clubs",
     "Aucun match disputé pour l'instant. Les statistiques de tes titulaires et de tes remplaçants entrés en jeu apparaîtront ici après chaque match.", renderPlayerStatsTable);
 }
 
 function renderVersusStatsTable() {
-  renderStatsTableInto("versus-stats", versusPlayerStats, statsUI.versus, versusStatsVersion, "📊 Statistiques Versus",
+  renderStatsTableInto("versus-stats", versusPlayerStats, statsUI.versus, versusStatsVersion, "📊 Mes joueurs — Match Versus",
     "Aucun Match Versus disputé pour l'instant. Les statistiques de tes joueurs apparaîtront ici après chaque Match Versus mené à son terme.", renderVersusStatsTable);
 }
 
@@ -2821,7 +2826,6 @@ let currentSlotId = null;
 function renderEquipe() {
   renderCaptainSelect();
   updateEquipeLockNote();
-  renderPlayerStatsTable();
   const container = document.getElementById("pitch-container");
   container.innerHTML = "";
 
@@ -4959,6 +4963,7 @@ function versusApplyResult(d) {
 
   versusDoneIds.push(d.id);
   if (versusDoneIds.length > 20) versusDoneIds.shift();
+  renderVersusStatsTable();
   versusLogEvent(`résultat : ${result} ${myScore}-${oppScore}${forfeit ? " (forfait" + (d.forfeitReason ? " : " + d.forfeitReason : "") + ")" : ""}`);
   versusStopWatch(); versusKeepAwake(false);
   versusDoc = null; versusShown = 0; versusActive = null;
@@ -5326,7 +5331,6 @@ function renderVersus() {
       <div class="match-main-col">${active ? versusActiveHtml(d) : versusLobbyHtml(versusRosterReady())}</div>
       <div class="match-history-panel">${versusRecordHtml()}</div>
     </div>
-    <div id="versus-stats" class="equipe-stats"></div>
     <details class="versus-tech" ${versusTechOpen ? "open" : ""}>
       <summary>🔧 Détails techniques (à envoyer si un problème survient)</summary>
       <pre id="versus-tech-log" class="versus-tech-log"></pre>
@@ -5351,7 +5355,6 @@ function renderVersus() {
   if (!active) renderVersusLobby();
   if (d && d.status === "pending") renderVersusWaitTimer(d);
   if (d && d.status === "running") renderVersusLive();
-  renderVersusStatsTable();
 }
 // ===== VERSUS UI : FIN =====
 

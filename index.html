@@ -185,7 +185,6 @@ const db = firebase.firestore();
         </div>
         <div class="equipe-dnd-hint">↔️ Glisse un joueur sur un autre poste (ou sur un nom de la liste) pour le déplacer ou l'échanger — il faut un poste en commun. Sur téléphone : appui long, puis glisse.</div>
         <div id="equipe-lock" class="equipe-lock hidden"></div>
-        <div id="equipe-stats" class="equipe-stats"></div>
         <div id="pitch-container"></div>
       </section>
 
@@ -250,7 +249,9 @@ const db = firebase.firestore();
         </div>
         <div class="stats-subtabs">
           <button class="stats-subtab active" data-sub="album">📖 Stats Album</button>
+          <button class="stats-subtab" data-sub="team">🏉 Stats équipe</button>
         </div>
+        <div id="stats-album-view">
         <div class="sort-controls">
           <label for="stats-sort-select">Trier par :</label>
           <select id="stats-sort-select">
@@ -263,6 +264,11 @@ const db = firebase.firestore();
           <span class="stats-sort-hint">s'applique aux clubs et aux nationalités</span>
         </div>
         <div id="stats-album-container"></div>
+        </div>
+        <div id="stats-team-view" class="hidden">
+          <div id="equipe-stats" class="equipe-stats"></div>
+          <div id="versus-stats" class="equipe-stats"></div>
+        </div>
       </section>
 
       <section id="tab-admin" class="tab-content">

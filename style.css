@@ -4153,3 +4153,6 @@ body.dnd-active, body.dnd-active * { cursor: grabbing !important; user-select: n
 .stat-bar span { display: block; height: 100%; border-radius: 999px; transition: width .4s; }
 .stat-row.complete .stat-pct { color: #1a1a1a; background: var(--gold); }
 @media (max-width: 768px) { .stats-album-grid { grid-template-columns: 1fr; } }
+
+#stats-album-view.hidden, #stats-team-view.hidden { display: none; }
+#stats-team-view .equipe-stats { margin-bottom: 1.2rem; }
