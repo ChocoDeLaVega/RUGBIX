@@ -4156,3 +4156,33 @@ body.dnd-active, body.dnd-active * { cursor: grabbing !important; user-select: n
 
 #stats-album-view.hidden, #stats-team-view.hidden { display: none; }
 #stats-team-view .equipe-stats { margin-bottom: 1.2rem; }
+
+/* ===== ADMIN : TAUX DE DROP ===== */
+.admin-card-wide { grid-column: 1 / -1; }
+.droprate-intro { margin: 0 0 0.8rem; font-size: 0.78rem; line-height: 1.55; color: rgba(255,255,255,0.6); }
+.droprate-scroll { overflow-x: auto; }
+.droprate-table { width: 100%; border-collapse: collapse; font-size: 0.8rem; color: #fff; }
+.droprate-table th, .droprate-table td { padding: 0.5rem 0.45rem; text-align: center; vertical-align: top; border-top: 1px solid rgba(255,255,255,0.07); }
+.droprate-table thead th { border-top: 0; font-size: 0.7rem; font-weight: 800; letter-spacing: 0.04em; text-transform: uppercase; color: rgba(255,255,255,0.65); }
+.droprate-table th small { display: block; margin-top: 0.15rem; font-size: 0.62rem; font-weight: 600; letter-spacing: 0; text-transform: none; color: rgba(255,255,255,0.4); }
+.droprate-pack { text-align: left !important; min-width: 9.5rem; font-size: 0.82rem; }
+.droprate-pack em { color: var(--gold); font-style: normal; }
+.droprate-input { width: 4.8rem; padding: 0.35rem 0.4rem; font-size: 0.82rem; font-weight: 700; text-align: right; color: #fff; background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; }
+.droprate-input:focus { outline: none; border-color: var(--gold); }
+.droprate-input.changed { border-color: var(--gold); background: rgba(255,215,0,0.12); }
+.droprate-hint { margin-top: 0.2rem; font-size: 0.62rem; color: rgba(255,255,255,0.4); white-space: nowrap; }
+.droprate-total { font-weight: 800; white-space: nowrap; }
+.droprate-total.ok { color: #05DF72; }
+.droprate-total.warn { color: #ffb84d; }
+.droprate-fixed { margin: 0.6rem 0; font-size: 0.72rem; color: rgba(255,255,255,0.45); }
+.droprate-spread { display: flex; align-items: center; gap: 0.7rem; flex-wrap: wrap; margin: 0.9rem 0; padding: 0.8rem 0.9rem; font-size: 0.76rem; line-height: 1.5; color: rgba(255,255,255,0.65); background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.1); border-radius: 10px; }
+.droprate-spread label { font-weight: 800; color: #fff; }
+.droprate-spread input { width: 4.5rem; padding: 0.35rem 0.4rem; font-weight: 700; text-align: right; color: #fff; background: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.18); border-radius: 6px; }
+.droprate-spread span { flex: 1 1 280px; }
+.droprate-actions { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.droprate-status { font-size: 0.78rem; color: rgba(255,255,255,0.6); }
+.droprate-status.ok { color: #05DF72; }
+.droprate-status.ko { color: #ffb84d; }
+.admin-card-wide { min-width: 0; max-width: 100%; }
+.droprate-scroll { max-width: 100%; -webkit-overflow-scrolling: touch; }
+@media (max-width: 768px) { .admin-grid > .admin-card-wide { width: calc(100vw - 2rem); max-width: 100%; box-sizing: border-box; } }

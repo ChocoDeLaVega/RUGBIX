@@ -434,6 +434,10 @@ async function loadPlayersOverrides() {
     if (!doc.exists) return;
     const data = doc.data();
 
+    // Taux de drop réglés par l'admin
+    if (data.packRates && typeof data.packRates === "object") dropRatesOverride = data.packRates;
+    if (typeof data.dropSpread === "number" && data.dropSpread >= 1) dropSpread = data.dropSpread;
+
     // Helper local pour ne pas dépendre de getCardKey
     const makeKey = p => `${p.name}|${p.team}`;
 
@@ -1230,6 +1234,137 @@ function adminClubPackCardHtml() {
     </div>`;
 }
 
+// ---- Admin : taux de drop ----
+function dropEditablePacks() {
+  return ["standard", "premium", "club", "legendaire", "international", "coup_envoi"].map(id => {
+    const pk = PACKS.find(p => p.id === id);
+    if (!pk) return null;
+    return { id, name: pk.name, cost: pk.cost, cardsCount: id === "coup_envoi" ? 3 : pk.cardsCount, guaranteed: pk.guaranteedRarity || null };
+  }).filter(Boolean);
+}
+
+const dropFmt = n => (n >= 100 ? Math.round(n) : Math.round(n * 10) / 10).toLocaleString("fr-FR");
+
+// « ≈ 1 pack sur N » : en moyenne, nombre de packs pour voir une carte précise de cette rareté
+function dropHint(rate, total, cardsCount, nCards) {
+  if (!rate || !total || !nCards) return "—";
+  const perPack = cardsCount * (rate / total) / nCards;
+  return perPack >= 1 ? "≈ chaque pack" : `≈ 1 pack sur ${dropFmt(1 / perPack)}`;
+}
+
+function adminDropRatesCardHtml() {
+  const counts = Object.fromEntries(DROP_RARITIES.map(r => [r, PLAYERS.filter(p => p.rarity === r).length]));
+  const head = DROP_RARITIES.map(r => `<th>${escapeHtml(RARITIES[r].label)}<small>${counts[r]} cartes</small></th>`).join("");
+  const rows = dropEditablePacks().map(pk => {
+    const rates = getPackRates(pk.id), def = DEFAULT_DROP_RATES[pk.id] || {};
+    const total = DROP_RARITIES.reduce((a, r) => a + rates[r], 0);
+    const modified = !!dropRatesOverride[pk.id];
+    const cells = DROP_RARITIES.map(r => `<td><input type="number" class="droprate-input${modified && rates[r] !== (def[r] || 0) ? " changed" : ""}" data-pack="${pk.id}" data-rar="${r}" min="0" max="100" step="0.01" value="${rates[r]}">
+      <div class="droprate-hint" data-hint="${pk.id}:${r}">${dropHint(rates[r], total, pk.cardsCount, counts[r])}</div></td>`).join("");
+    return `<tr data-row="${pk.id}">
+      <th class="droprate-pack">${escapeHtml(pk.name)}<small>${pk.cost ? pk.cost + " RUGBIZ" : "gratuit"} · ${pk.cardsCount} carte${pk.cardsCount > 1 ? "s" : ""}${pk.guaranteed ? " · 1 " + escapeHtml(RARITIES[pk.guaranteed].label) + " garantie" : ""}${modified ? " · <em>modifié</em>" : ""}</small></th>
+      ${cells}
+      <td class="droprate-total" data-total="${pk.id}"></td>
+      <td><button class="admin-btn admin-btn-secondary droprate-reset" data-pack="${pk.id}" title="Remettre les valeurs par défaut de ce pack">↩️</button></td></tr>`;
+  }).join("");
+  return `
+    <div class="admin-card admin-card-wide" id="admin-droprates-card">
+      <h3>🎲 Taux de drop</h3>
+      <p class="droprate-intro">Chances (en %) qu'une carte tirée dans le pack soit de chaque rareté. Si le total n'est pas 100 %, il est ramené à 100 % automatiquement. Sous chaque case : en moyenne, le nombre de packs pour voir <em>une carte précise</em> de cette rareté. Les changements s'appliquent aux joueurs à leur prochaine connexion.</p>
+      <div class="droprate-scroll"><table class="droprate-table">
+        <thead><tr><th>Pack</th>${head}<th>Total</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>
+      <p class="droprate-fixed">Pack XV Démarrage : composition fixe (13 Communes + 2 Rares), non concerné.</p>
+      <div class="droprate-spread">
+        <label for="droprate-spread">Écart de chance dans une rareté</label>
+        <input type="number" id="droprate-spread" min="1" max="50" step="0.5" value="${dropSpread}">
+        <span>La carte la moins bien notée d'une rareté tombe <strong id="droprate-spread-text">${dropSpread}</strong> fois plus souvent que la mieux notée. <strong>1</strong> = toutes les cartes d'une même rareté ont la même chance. Plus l'écart est grand, plus il y a de doublons et plus il est long de compléter l'album.</span>
+      </div>
+      <div class="droprate-actions">
+        <button id="droprate-save" class="admin-btn">💾 Enregistrer les taux</button>
+        <button id="droprate-reset-all" class="admin-btn admin-btn-secondary">↩️ Tout remettre par défaut</button>
+        <span id="droprate-status" class="droprate-status"></span>
+      </div>
+    </div>`;
+}
+
+function refreshDropRow(packId) {
+  const pk = dropEditablePacks().find(p => p.id === packId);
+  if (!pk) return;
+  const inputs = [...document.querySelectorAll(`.droprate-input[data-pack="${packId}"]`)];
+  const vals = Object.fromEntries(inputs.map(i => [i.dataset.rar, Math.max(0, parseFloat(i.value) || 0)]));
+  const total = DROP_RARITIES.reduce((a, r) => a + vals[r], 0);
+  const def = DEFAULT_DROP_RATES[packId] || {};
+  const counts = Object.fromEntries(DROP_RARITIES.map(r => [r, PLAYERS.filter(p => p.rarity === r).length]));
+  inputs.forEach(i => {
+    const hint = document.querySelector(`[data-hint="${packId}:${i.dataset.rar}"]`);
+    if (hint) hint.textContent = dropHint(vals[i.dataset.rar], total, pk.cardsCount, counts[i.dataset.rar]);
+    i.classList.toggle("changed", Math.abs(vals[i.dataset.rar] - (def[i.dataset.rar] || 0)) > 0.0001);
+  });
+  const cell = document.querySelector(`[data-total="${packId}"]`);
+  if (cell) {
+    const ok = Math.abs(total - 100) < 0.005;
+    cell.textContent = `${Math.round(total * 100) / 100} %`;
+    cell.classList.toggle("ok", ok);
+    cell.classList.toggle("warn", !ok);
+    cell.title = ok ? "" : total > 0 ? "Le total sera ramené à 100 % au moment du tirage" : "Au moins une rareté doit être supérieure à 0";
+  }
+}
+
+function bindDropRatesEvents() {
+  const card = document.getElementById("admin-droprates-card");
+  if (!card) return;
+  dropEditablePacks().forEach(pk => refreshDropRow(pk.id));
+  card.querySelectorAll(".droprate-input").forEach(i => i.addEventListener("input", () => refreshDropRow(i.dataset.pack)));
+  const spread = document.getElementById("droprate-spread");
+  spread.addEventListener("input", () => { document.getElementById("droprate-spread-text").textContent = parseFloat(spread.value) || 1; });
+  card.querySelectorAll(".droprate-reset").forEach(b => b.addEventListener("click", () => {
+    const def = DEFAULT_DROP_RATES[b.dataset.pack] || {};
+    card.querySelectorAll(`.droprate-input[data-pack="${b.dataset.pack}"]`).forEach(i => { i.value = def[i.dataset.rar] || 0; });
+    refreshDropRow(b.dataset.pack);
+    document.getElementById("droprate-status").textContent = "Valeurs par défaut remises : clique sur « Enregistrer » pour les appliquer.";
+  }));
+  document.getElementById("droprate-reset-all").addEventListener("click", () => {
+    card.querySelectorAll(".droprate-input").forEach(i => { i.value = (DEFAULT_DROP_RATES[i.dataset.pack] || {})[i.dataset.rar] || 0; });
+    spread.value = DEFAULT_DROP_SPREAD;
+    document.getElementById("droprate-spread-text").textContent = DEFAULT_DROP_SPREAD;
+    dropEditablePacks().forEach(pk => refreshDropRow(pk.id));
+    document.getElementById("droprate-status").textContent = "Tout est remis par défaut : clique sur « Enregistrer » pour l'appliquer.";
+  });
+  document.getElementById("droprate-save").addEventListener("click", saveDropRates);
+}
+
+async function saveDropRates() {
+  const status = document.getElementById("droprate-status");
+  const fail = msg => { status.textContent = "⚠️ " + msg; status.className = "droprate-status ko"; };
+  const rates = {};
+  document.querySelectorAll(".droprate-input").forEach(i => {
+    const v = parseFloat(i.value);
+    (rates[i.dataset.pack] = rates[i.dataset.pack] || {})[i.dataset.rar] = Number.isFinite(v) && v > 0 ? Math.round(v * 100) / 100 : 0;
+  });
+  for (const pk of dropEditablePacks()) {
+    if (DROP_RARITIES.reduce((a, r) => a + rates[pk.id][r], 0) <= 0) return fail(`${pk.name} : au moins une rareté doit avoir un taux supérieur à 0.`);
+  }
+  const spread = parseFloat(document.getElementById("droprate-spread").value);
+  if (!Number.isFinite(spread) || spread < 1 || spread > 50) return fail("L'écart de chance doit être compris entre 1 et 50.");
+  const DEL = firebase.firestore.FieldValue.delete();
+  const sameAsDefault = id => DROP_RARITIES.every(r => Math.abs(rates[id][r] - ((DEFAULT_DROP_RATES[id] || {})[r] || 0)) < 0.0001);
+  const packRatesDoc = {}, newOverride = {};
+  Object.keys(rates).forEach(id => { if (sameAsDefault(id)) packRatesDoc[id] = DEL; else { packRatesDoc[id] = rates[id]; newOverride[id] = rates[id]; } });
+  try {
+    await db.collection("playersOverrides").doc("data").set({ packRates: packRatesDoc, dropSpread: Math.abs(spread - DEFAULT_DROP_SPREAD) < 0.0001 ? DEL : spread }, { merge: true });
+  } catch (e) { return fail("Enregistrement impossible : " + e.message); }
+  dropRatesOverride = newOverride;
+  dropSpread = spread;
+  dropRangeCache = { t: 0, ranks: null };
+  logAdminAction("drop_rates", `Taux de drop modifiés (${Object.keys(newOverride).length} pack(s) personnalisé(s), écart ${spread})`);
+  const el = document.getElementById("admin-droprates-card");
+  if (el) { el.outerHTML = adminDropRatesCardHtml(); bindDropRatesEvents(); }
+  const st = document.getElementById("droprate-status");
+  if (st) { st.textContent = "✅ Taux enregistrés."; st.className = "droprate-status ok"; }
+}
+
 let adminClubPackTimer = null;
 function startAdminClubPackCountdown() {
   if (adminClubPackTimer) clearInterval(adminClubPackTimer);
@@ -1244,6 +1379,85 @@ function startAdminClubPackCountdown() {
   adminClubPackTimer = setInterval(tick, 1000);
 }
 
+// =========================================================
+// TAUX DE DROP : chances (en %) qu'une carte tirée soit de chaque rareté, pack par pack.
+// Réglables dans Admin > Taux de drop. Une fois la rareté choisie, la carte est tirée dans cette rareté en favorisant
+// légèrement les cartes les moins bien notées (écart de chance réglable) : plus de doublons, et les cartes de haut
+// de rareté restent plus difficiles à obtenir.
+// ===== TAUX DE DROP : DEBUT =====
+const DROP_RARITIES = ["commune", "rare", "epique", "international", "legendaire"];
+const DEFAULT_DROP_SPREAD = 6;   // la carte la moins bien notée d'une rareté tombe 6 fois plus souvent que la mieux notée
+const DEFAULT_DROP_RATES = {
+  standard:      { commune: 84, rare: 13.7, epique: 2,   international: 0.3,  legendaire: 0 },     // Pack Nationale
+  premium:       { commune: 62.5, rare: 30, epique: 6.5, international: 1,    legendaire: 0 },     // Pack Pro D2
+  club:          { commune: 62.5, rare: 30, epique: 6.5, international: 1,    legendaire: 0 },     // Pack Club (mêmes chances que le Pro D2)
+  legendaire:    { commune: 40, rare: 46.5, epique: 12,  international: 1.5,  legendaire: 0 },     // Pack TOP 14 (1 Épique garantie)
+  international: { commune: 0,  rare: 0,    epique: 0,   international: 0,    legendaire: 100 },   // Pack Légende
+  coup_envoi:    { commune: 78, rare: 18.5, epique: 3.3, international: 0.15, legendaire: 0.05 }   // Pack Coup d'Envoi (3 cartes gratuites par jour)
+};
+let dropRatesOverride = {};            // taux modifiés par l'admin (Firestore)
+let dropSpread = DEFAULT_DROP_SPREAD;
+let dropRangeCache = { t: 0, ranks: null };
+
+// Taux en vigueur pour un pack : valeurs de l'admin, sinon valeurs par défaut
+function getPackRates(packId) {
+  const base = DEFAULT_DROP_RATES[packId], ov = dropRatesOverride[packId];
+  const out = {};
+  if (!base && !ov) {   // pack inconnu : on garde l'ancien calcul (poids de la rareté x modificateur du pack)
+    const pk = PACKS.find(p => p.id === packId);
+    DROP_RARITIES.forEach(r => { out[r] = pk && pk.weightModifier ? PLAYERS.filter(p => p.rarity === r).length * RARITIES[r].weight * (pk.weightModifier[r] ?? 1) : 0; });
+    return out;
+  }
+  DROP_RARITIES.forEach(r => {
+    const v = ov && ov[r] !== undefined ? Number(ov[r]) : Number(base ? base[r] : 0);
+    out[r] = Number.isFinite(v) && v > 0 ? v : 0;
+  });
+  return out;
+}
+
+// Choisit une rareté selon les taux, parmi celles qui existent dans le jeu (les taux sont ramenés à 100 %)
+function rollRarity(rates, allowed) {
+  if (!allowed.length) return null;
+  const w = allowed.map(r => rates[r] || 0), total = w.reduce((a, b) => a + b, 0);
+  if (total <= 0) return allowed[0];
+  let roll = Math.random() * total;
+  for (let i = 0; i < allowed.length; i++) { roll -= w[i]; if (roll <= 0) return allowed[i]; }
+  return allowed[allowed.length - 1];
+}
+
+// Classement des cartes dans leur rareté, de la moins bien notée (0) à la mieux notée (1)
+function dropRanks() {
+  const now = Date.now();
+  if (dropRangeCache.ranks && now - dropRangeCache.t < 5000) return dropRangeCache.ranks;
+  const ranks = new Map();
+  DROP_RARITIES.forEach(r => {
+    const list = PLAYERS.filter(p => p.rarity === r).sort((a, b) => getPlayerNote(a) - getPlayerNote(b) || String(a.name).localeCompare(String(b.name)));
+    list.forEach((p, k) => ranks.set(p, list.length > 1 ? k / (list.length - 1) : 0));
+  });
+  dropRangeCache = { t: now, ranks };
+  return ranks;
+}
+
+// Poids d'une carte dans sa rareté : `dropSpread` pour la moins bien notée, 1 pour la mieux notée, progressif entre les deux
+function dropWeight(p) {
+  const S = Math.max(1, dropSpread);
+  if (S === 1) return 1;
+  const r = dropRanks().get(p);
+  return r === undefined ? 1 : 1 + (S - 1) * (1 - r);
+}
+
+function pickCardOfRarity(rarity, pool) {
+  const list = (pool || PLAYERS).filter(p => p.rarity === rarity);
+  if (!list.length) return null;
+  const w = list.map(dropWeight);
+  let roll = Math.random() * w.reduce((a, b) => a + b, 0);
+  for (let i = 0; i < list.length; i++) { roll -= w[i]; if (roll <= 0) return list[i]; }
+  return list[list.length - 1];
+}
+
+function rarityListIn(pool) { return DROP_RARITIES.filter(r => pool.some(p => p.rarity === r)); }
+// ===== TAUX DE DROP : FIN =====
+
 // Tire les cartes : joueurs du club uniquement, légendes exclues, sans doublon dans le pack,
 // selon les chances de rareté du pack.
 function drawClubPackCards(pack, clubKey) {
@@ -1255,18 +1469,16 @@ function drawClubPackCards(pack, clubKey) {
     seen.add(key);
     return true;
   });
-  const mods = pack.weightModifier || {};
+  const rates = getPackRates(pack.id);
   const cards = [];
   for (let i = 0; i < pack.cardsCount && remaining.length > 0; i++) {
-    const weights = remaining.map(p => RARITIES[p.rarity].weight * (mods[p.rarity] ?? 1));
-    let roll = Math.random() * weights.reduce((a, b) => a + b, 0);
-    let idx = weights.findIndex(w => (roll -= w) <= 0);
-    if (idx < 0) idx = remaining.length - 1;
-    cards.push(remaining.splice(idx, 1)[0]);
+    const rarity = rollRarity(rates, rarityListIn(remaining));   // seules les raretés encore présentes dans le club comptent
+    const card = pickCardOfRarity(rarity, remaining);
+    cards.push(card);
+    remaining.splice(remaining.indexOf(card), 1);
   }
   return cards;
 }
-
 // Achat limité à 1 par jour — la date est conservée dans Firestore (pas de contournement par rafraîchissement)
 function isClubPackAvailable() {
   if (DEV_MODE) return true;
@@ -1506,11 +1718,7 @@ function openPack(packId, cost) {
 
   const drawnCards = [];
   for (let i = 0; i < pack.cardsCount; i++) {
-    if (pack.forcedRarity) {
-      drawnCards.push(drawCardOfRarity(pack.forcedRarity));
-    } else {
-      drawnCards.push(drawRandomCard(pack));
-    }
+    drawnCards.push(drawRandomCard(pack));
   }
 
   // Garantie de rareté minimale (si configurée)
@@ -1615,26 +1823,8 @@ function drawCoupEnvoi() {
 }
 
 function drawDailyCard() {
-  const roll = Math.random() * 100;
-  let rarity;
-
-  if (roll < 75)       rarity = "commune";      // 75%
-  else if (roll < 95)  rarity = "rare";          // 20%
-  else if (roll < 99.9) rarity = "epique";       // 4.9%
-  else {
-    // 0.1% : Légendaire ou International (50/50)
-    rarity = Math.random() < 0.5 ? "legendaire" : "international";
-  }
-
-  const pool = PLAYERS.filter(p => p.rarity === rarity);
-  if (!pool.length) {
-    // Fallback commune
-    const fallback = PLAYERS.filter(p => p.rarity === "commune");
-    return fallback[Math.floor(Math.random() * fallback.length)];
-  }
-  return pool[Math.floor(Math.random() * pool.length)];
+  return pickCardOfRarity(rollRarity(getPackRates("coup_envoi"), rarityListIn(PLAYERS)));
 }
-
 function showCoupEnvoiModal(pack, result) {
   document.getElementById("opening-title").textContent = `${pack.name} — Résultats`;
 
@@ -1666,41 +1856,16 @@ function showCoupEnvoiModal(pack, result) {
 }
 
 function drawCardOfRarity(rarity) {
-  const pool = PLAYERS.filter(p => p.rarity === rarity);
-  return pool[Math.floor(Math.random() * pool.length)];
+  return pickCardOfRarity(rarity);
 }
-
 // Tire une carte aléatoire selon les pondérations du pack
 // Si "forceRarity" est fourni, on tire uniquement parmi cette rareté (ou supérieure)
 function drawRandomCard(pack, forceMinRarity = null) {
-  const order = ["commune", "rare", "epique", "international", "legendaire"];
-  let pool = PLAYERS;
-
-  if (forceMinRarity) {
-    const minIndex = order.indexOf(forceMinRarity);
-    pool = PLAYERS.filter(p => order.indexOf(p.rarity) >= minIndex);
-  }
-
-  // Calcul des poids combinés (rareté de base * modificateur du pack)
-  const weighted = pool
-    .filter(player => RARITIES[player.rarity])
-    .map(player => {
-      const baseWeight = RARITIES[player.rarity].weight;
-      const modifier = pack.weightModifier[player.rarity] ?? 1;
-      return { player, weight: baseWeight * modifier };
-    });
-
-  const totalWeight = weighted.reduce((sum, w) => sum + w.weight, 0);
-  let roll = Math.random() * totalWeight;
-
-  for (const w of weighted) {
-    roll -= w.weight;
-    if (roll <= 0) return w.player;
-  }
-
-  return weighted[weighted.length - 1].player; // fallback
+  const minIdx = forceMinRarity ? DROP_RARITIES.indexOf(forceMinRarity) : 0;
+  const allowed = rarityListIn(PLAYERS).filter(r => DROP_RARITIES.indexOf(r) >= minIdx);
+  const rarity = rollRarity(getPackRates(pack.id), allowed);
+  return rarity ? pickCardOfRarity(rarity) : PLAYERS[Math.floor(Math.random() * PLAYERS.length)];
 }
-
 // ---------------------------------------------------------
 // COLLECTION
 // ---------------------------------------------------------
@@ -5424,6 +5589,8 @@ async function renderAdmin() {
 
       ${adminClubPackCardHtml()}
 
+      ${adminDropRatesCardHtml()}
+
       <div class="admin-card">
         <h3>💰 Envoyer des RUGBIZ</h3>
         <div class="admin-form">
@@ -5783,6 +5950,7 @@ async function loadAdminHistory() {
 
 function bindAdminEvents() {
   startAdminClubPackCountdown();
+  bindDropRatesEvents();
   // Charger l'historique
   loadAdminHistory();
 
@@ -5865,7 +6033,7 @@ function bindAdminEvents() {
       // Autres packs : tirage normal
       else {
         for (let i = 0; i < pack.cardsCount; i++) {
-          drawn.push(pack.forcedRarity ? drawCardOfRarity(pack.forcedRarity) : drawRandomCard(pack));
+          drawn.push(drawRandomCard(pack));
         }
       }
 
